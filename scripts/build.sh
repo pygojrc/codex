@@ -52,10 +52,14 @@ if [[ ${1:-} == prepare ]]; then
     cargo tree --locked -p dot --depth 1
     exit
 fi
-cargo build --locked -p dot --bin dot
-cargo test --locked -p dot --bin dot
 if [[ ${1:-} == test ]]; then
+    cargo test --locked -p dot --bin dot
     cargo test --locked -p codex-tui --lib -- dot:: app::dots::
+    exit
 fi
-install -m755 "$CARGO_TARGET_DIR/debug/dot" "$root/target/release/dot"
+# Keep the optimized release profile within Linux runner memory limits.
+export CARGO_PROFILE_RELEASE_LTO=false CARGO_PROFILE_RELEASE_DEBUG=0
+export CARGO_PROFILE_RELEASE_CODEGEN_UNITS=64 CARGO_PROFILE_RELEASE_OPT_LEVEL=2
+cargo build --locked --release -p dot --bin dot
+install -m755 "$CARGO_TARGET_DIR/release/dot" "$root/target/release/dot"
 strip "$root/target/release/dot"
