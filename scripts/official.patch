@@ -1,0 +1,275 @@
+--- a/tui/src/lib.rs
++++ b/tui/src/lib.rs
+@@ -155,6 +155,14 @@
+ mod debug_config;
+ mod diff_render;
+ mod dot;
++
++// Some(None) opens the primary Dot. None leaves upstream test fixtures unchanged.
++static DOT_TARGET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
++
++pub fn set_dot_target(target: Option<String>) {
++    let _ = DOT_TARGET.set(target);
++}
++
+ mod dynamic_tools;
+ mod dynamic_tools_mcp;
+ mod empty_state_animation;
+--- a/tui/src/startup_orchestration.rs
++++ b/tui/src/startup_orchestration.rs
+@@ -377,7 +377,7 @@
+         cli.terminal_resume = None;
+     }
+ 
+-    let reuse_implicit_local_daemon = daemon_exclusion.is_none();
++    let reuse_implicit_local_daemon = crate::DOT_TARGET.get().is_none() && daemon_exclusion.is_none();
+     let initial_screen = if cli.resume_picker || cli.fork_picker || cli.agents_overview {
+         startup_draft::StartupDraftInitialScreen::SessionPicker
+     } else if !cli.cloud.enabled
+--- a/tui/src/app/startup.rs
++++ b/tui/src/app/startup.rs
+@@ -1524,7 +1524,12 @@
+         for session in &other_backends {
+             app.backend_registry.connect(session);
+         }
+-        if start_in_agents_overview {
++        if let Some(target) = crate::DOT_TARGET.get() {
++            anyhow::ensure!(start_in_agents_overview && !pending_startup_thread_start, "Dot requires threadless startup");
++            anyhow::ensure!(app.config.features.enabled(codex_features::Feature::TuiDots), "Dot is disabled in this configuration");
++            app.discover_dot_for_agents(&app_server);
++            app.request_dot(&app_server, target.clone(), crate::dot::OpenOrigin::Conversation);
++        } else if start_in_agents_overview {
+             app.open_agents_overview(&app_server);
+         } else {
+             app.refresh_agents_overview_threads(&app_server);
+--- a/tui/src/app/dots/mod.rs
++++ b/tui/src/app/dots/mod.rs
+@@ -175,7 +175,7 @@
+             .set_side_conversation_context_label(Some(label));
+     }
+ 
+-    fn request_dot(
++    pub(in crate::app) fn request_dot(
+         &mut self,
+         server: &AppServerSession,
+         target: Option<String>,
+@@ -194,7 +194,8 @@
+             return;
+         }
+         let source = self.current_displayed_thread_id();
+-        if source.is_none()
++        if crate::DOT_TARGET.get().is_none()
++            && source.is_none()
+             && self.chat_widget.dot_room.is_none()
+             && !matches!(self.app_server_target, AppServerTarget::LocalDaemon { .. })
+         {
+@@ -576,7 +577,7 @@
+                             self.threads.dots.memberships.clear();
+                         }
+                         self.chat_widget.add_info_message(
+-                            "No primary Dot is set. Use the agent command center to open another Dot.".into(),
++                            "No primary Dot is set. Press F6 to select another Dot or start dot --id ID.".into(),
+                             /*hint*/ None,
+                         );
+                     }
+--- a/tui/src/app/dots/directory.rs
++++ b/tui/src/app/dots/directory.rs
+@@ -43,6 +43,14 @@
+ }
+ 
+ impl State {
++    pub(in crate::app) fn next_dot_id(&self) -> Option<String> {
++        let entries = &self.directory.catalog.entries;
++        let current = self.room.as_ref().map(|room| &room.profile.id);
++        let index = entries.iter().position(|entry| Some(&entry.id) == current);
++        let next = index.map_or(0, |i| (i + 1) % entries.len());
++        entries.get(next).map(|entry| entry.id.clone())
++    }
++
+     pub(in crate::app) fn rows(
+         &self,
+     ) -> Vec<crate::app::agents_overview_view::command_center::DotRow> {
+--- a/tui/src/app/terminal_input.rs
++++ b/tui/src/app/terminal_input.rs
+@@ -70,6 +70,36 @@
+         app_server: &mut AppServerSession,
+         event: TuiEvent,
+     ) -> Result<AppRunControl> {
++        if let Some(target) = crate::DOT_TARGET.get() {
++            let disconnected = self.chat_widget.dot_room.is_none();
++            if let TuiEvent::Key(key) = &event
++                && key.kind == KeyEventKind::Press
++            {
++                if (key.code == KeyCode::Char('q') && key.modifiers.contains(KeyModifiers::CONTROL))
++                    || (disconnected && key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL)) {
++                    return Ok(AppRunControl::Exit(ExitReason::UserRequested));
++                }
++                let selected = match key.code {
++                    KeyCode::F(5) => Some(target.clone()),
++                    KeyCode::F(6) => {
++                        let next = self.threads.dots.next_dot_id();
++                        self.discover_dot_for_agents(app_server);
++                        next.map(Some)
++                    }
++                    KeyCode::F(7) => Some(None),
++                    _ => None,
++                };
++                if let Some(id) = selected {
++                    self.request_dot(app_server, id, crate::dot::OpenOrigin::Conversation);
++                    tui.frame_requester().schedule_frame();
++                    return Ok(AppRunControl::Continue);
++                }
++            }
++            // Never route text or pasted attachments to a non-Dot composer.
++            if disconnected && matches!(&event, TuiEvent::Key(_) | TuiEvent::Paste(_) | TuiEvent::Mouse(_)) {
++                return Ok(AppRunControl::Continue);
++            }
++        }
+         let Some(incoming) = self.begin_tui_event(tui, app_server, event) else {
+             return Ok(AppRunControl::Continue);
+         };
+--- a/tui/src/app/agents_overview.rs
++++ b/tui/src/app/agents_overview.rs
+@@ -381,6 +381,9 @@
+     }
+ 
+     pub(super) fn open_agents_overview(&mut self, app_server: &AppServerSession) {
++        if crate::DOT_TARGET.get().is_some() {
++            return;
++        }
+         self.discover_dot_for_agents(app_server);
+         let dock = self.local_settings.workspace_enabled(&self.config);
+         let overview = &mut self.agents_overview;
+--- a/tui/src/dot/transport.rs
++++ b/tui/src/dot/transport.rs
+@@ -308,6 +308,10 @@
+     else {
+         return false;
+     };
++    if status.auth_method == Some(AuthMode::ChatgptAuthTokens) {
++        return is_dot_override(token) && token == local.access_token
++            && token_matches_identity(local, token);
++    }
+     if status.auth_method != Some(AuthMode::Chatgpt) {
+         return false;
+     }
+@@ -328,6 +332,18 @@
+     })
+ }
+ 
++fn is_dot_override(token: &str) -> bool {
++    crate::DOT_TARGET.get().is_some()
++        && !token.is_empty()
++        && std::env::var("DOT_ACCESS_TOKEN").is_ok_and(|value| value.trim() == token)
++}
++
++fn supported_local_auth(auth: &CodexAuth) -> bool {
++    matches!(auth, CodexAuth::Chatgpt(_))
++        || (auth.is_external_chatgpt_tokens()
++            && auth.get_token_data().is_ok_and(|data| is_dot_override(&data.access_token)))
++}
++
+ impl Client {
+     pub async fn connect(config: &Config, server: &AppServerRequestHandle) -> Result<Self> {
+         let auth = config
+@@ -335,7 +351,7 @@
+             .load_auth(/*enable_codex_api_key_env*/ false)
+             .await?
+             .context("Sign in with ChatGPT to open your Dot")?;
+-        if !matches!(auth, CodexAuth::Chatgpt(_)) || auth.is_fedramp_account() {
++        if !supported_local_auth(&auth) || auth.is_fedramp_account() {
+             bail!("Dot conversation requires a local ChatGPT login");
+         }
+         let client = Self {
+@@ -465,7 +481,7 @@
+             .load_auth(/*enable_codex_api_key_env*/ false)
+             .await?
+             .ok_or(LoginChanged)?;
+-        if !matches!(current, CodexAuth::Chatgpt(_))
++        if !supported_local_auth(&current)
+             || current.is_fedramp_account()
+             || !self.matches_identity(&current)
+         {
+--- a/app-server-client/src/lib.rs
++++ b/app-server-client/src/lib.rs
+@@ -459,6 +459,15 @@
+     /// Callers that expect a concrete response type should usually prefer
+     /// [`request_typed`](Self::request_typed).
+     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
++        if matches!(&request, ClientRequest::ThreadStart { .. }
++            | ClientRequest::ThreadResume { .. }
++            | ClientRequest::ThreadFork { .. }
++            | ClientRequest::TurnStart { .. }
++            | ClientRequest::TurnSteer { .. }
++            | ClientRequest::ReviewStart { .. }
++            | ClientRequest::OneOffCommandExec { .. }) {
++            return Err(IoError::new(ErrorKind::PermissionDenied, "Coding sessions are disabled in Dot"));
++        }
+         let (response_tx, response_rx) = oneshot::channel();
+         self.command_tx
+             .send(ClientCommand::Request {
+@@ -644,6 +653,15 @@
+     }
+ 
+     pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
++        if matches!(&request, ClientRequest::ThreadStart { .. }
++            | ClientRequest::ThreadResume { .. }
++            | ClientRequest::ThreadFork { .. }
++            | ClientRequest::TurnStart { .. }
++            | ClientRequest::TurnSteer { .. }
++            | ClientRequest::ReviewStart { .. }
++            | ClientRequest::OneOffCommandExec { .. }) {
++            return Err(IoError::new(ErrorKind::PermissionDenied, "Coding sessions are disabled in Dot"));
++        }
+         let (response_tx, response_rx) = oneshot::channel();
+         self.command_tx
+             .send(ClientCommand::Request {
+--- a/Cargo.toml
++++ b/Cargo.toml
+@@ -1,5 +1,6 @@
+ [workspace]
+ members = [
++    "dot",
+     "aws-auth",
+     "analytics",
+     "agent-graph-store",
+--- a/Cargo.lock
++++ b/Cargo.lock
+@@ -7533,6 +7533,29 @@
+ ]
+ 
+ [[package]]
++name = "dot"
++version = "0.2.0"
++dependencies = [
++ "anyhow",
++ "axum",
++ "base64 0.22.1",
++ "clap",
++ "codex-arg0",
++ "codex-build-info",
++ "codex-config",
++ "codex-login",
++ "codex-tui",
++ "codex-utils-home-dir",
++ "libc",
++ "reqwest 0.12.28",
++ "serde",
++ "serde_json",
++ "time",
++ "tokio",
++ "uuid",
++]
++
++[[package]]
+ name = "dotenvy"
+ version = "0.15.7"
+ source = "registry+https://github.com/rust-lang/crates.io-index"
+@@ -13927,6 +13950,7 @@
+  "js-sys",
+  "log",
+  "mime",
++ "mime_guess",
+  "native-tls",
+  "percent-encoding",
+  "pin-project-lite",

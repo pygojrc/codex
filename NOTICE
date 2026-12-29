@@ -4,3 +4,6 @@ Copyright 2025 OpenAI
 This project includes code derived from [Ratatui](https://github.com/ratatui/ratatui), licensed under the MIT license.
 Copyright (c) 2016-2022 Florian Dehau
 Copyright (c) 2023-2025 The Ratatui Developers
+
+Dot standalone distribution, modified from OpenAI Codex cfbdbdcc4a6308425c91e70d30fca332f1bdd530.
+Changes include threadless Dot startup, local account override, terminal controls and an HTTP MCP adapter.

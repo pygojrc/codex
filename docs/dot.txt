@@ -1,26 +1,17 @@
 用法
-  dot                      进入终端聊天，默认打开主 Dot
+  dot                      启动官方 Dot 终端，自动查询主 Dot
+  dot --id ID              打开指定 Dot（可以用 MCP dot_list 查 ID）
   dot dot-server           启动本机 HTTP MCP 服务
   dot -h, --help           显示完整文档
   dot dot-server -h        只看服务、工具参数与调用示例
   dot --version            查看版本
 
-终端聊天
-  Enter 发送，PgUp/PgDn 滚动，Ctrl+C 或 /quit 退出。
-  /help              查看快捷帮助，Esc 关闭
-  F5                 断连时重试主 Dot，保留文本草稿，连接后需按 Enter 发送
-  /dots              查看 Dot 名称、主 Dot 标记和 ID，Esc 返回
-  /use ID            选择指定 Dot
-  /primary           切回主 Dot
-  /older             加载上一页消息
-  /refresh           重新拉取最新消息，默认每 3 秒轮询
-  /read              标记已加载的最新消息为已读
-  /reply 消息ID      引用消息，随后输入正文并回车
-  /attach 文件名     从 DOT_UPLOAD_DIR 添加文件或图片，可重复
-  /clear             取消待发送的附件和引用
-  /react 消息ID 👍   添加表情，省略表情可取消
-  //文本             发送以一个斜杠开头的文本
-
-  示例：DOT_UPLOAD_DIR="$HOME/dot-outbox" dot
-  先把允许发送的图片放入该目录，在 TUI 输入 /attach photo.png 回车，
-  然后输入消息回车。只发附件时再按一次 Enter。
+终端
+  默认沿用 Codex 的 ChatGPT 登录和账号检查。文件登录通常保存在
+  ~/.codex/auth.json 或 $CODEX_HOME/auth.json，首次启动可按登录界面操作。
+  非空 DOT_ACCESS_TOKEN 只覆盖本次运行，不保存，不自动续期。
+  Enter 发送，Ctrl+Q 退出，F5 重试启动目标，F6 切换到下一个 Dot，
+  F7 返回主 Dot。正在连接或未连接时，普通输入会被忽略。
+  聊天使用官方历史、WebSocket 实时更新、断线恢复、图片上传和预览。
+  图片显示效果取决于终端能力。操作以官方界面提示为准。
+  旧版 /primary、/use 等自定义命令已移除。普通文件可用 MCP dot_send 发送。

@@ -1,8 +1,9 @@
+#![recursion_limit = "512"]
 mod client;
 mod files;
 mod mcp;
+mod terminal;
 mod tools;
-mod tui;
 
 use anyhow::{Result, bail};
 use client::Client;
@@ -10,9 +11,14 @@ use std::{env, sync::Arc};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    codex_build_info::initialize!();
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {
-        [] => tui::run(Arc::new(Client::new()?)).await,
+        [] => terminal::run(None).await,
+        [flag, id] if flag == "--id" => {
+            client::opaque(id, "Dot ID")?;
+            terminal::run(Some(id.clone())).await
+        }
         [cmd] if cmd == "dot-server" => {
             let port = env::var("DOT_PORT")
                 .unwrap_or_else(|_| "8787".into())
@@ -29,7 +35,7 @@ async fn main() -> Result<()> {
         }
         [flag] if flag == "-h" || flag == "--help" => help(true),
         [cmd, flag] if cmd == "dot-server" && (flag == "-h" || flag == "--help") => help(false),
-        _ => bail!("Usage: dot [dot-server] [-h | --help]"),
+        _ => bail!("Usage: dot [--id ID | dot-server] [-h | --help]"),
     }
 }
 

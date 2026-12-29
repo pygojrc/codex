@@ -3,11 +3,6 @@ import asyncio
 import base64
 import json
 import os
-import pty
-import re
-import termios
-import select
-import time
 from pathlib import Path
 import subprocess
 import threading
@@ -188,63 +183,6 @@ async def exercise(url):
 
 
 
-def terminal(exe, env, recover=False):
-    global primary
-    if recover:
-        primary = dict(dot, messaging_room_id="bad:room")
-    master, slave = pty.openpty()
-    termios.tcsetwinsize(slave, (32, 115))
-    proc = subprocess.Popen([exe], stdin=slave, stdout=slave, stderr=slave,
-                            env=env | {"TERM": "xterm-256color"})
-    os.close(slave)
-    def expect(label):
-        out = b""
-        deadline = time.monotonic() + 7
-        while time.monotonic() < deadline:
-            if select.select([master], [], [], 0.2)[0]:
-                out += os.read(master, 65536)
-                if label.encode() in re.sub(rb"\x1b\[[\d;?]*[A-Za-z]", b"", out):
-                    return
-        raise AssertionError((label, out[-350:]))
-    try:
-        if recover:
-            expect("messaging_room_id")
-            os.write(master, b"draft-123\r")
-            expect("草稿已保留")
-            assert not writes
-            primary = dot
-            os.write(master, b"\x1b[15~")
-            expect("已连接")
-            assert not writes
-            os.write(master, b"\r")
-            expect("已发送")
-            assert len(writes) == 1 and writes[0][2]["content"]["text"] == "draft-123"
-            os.write(master, b"\x03")
-            assert proc.wait(timeout=3) == 0
-            print("PASS: TUI connection failure, preserved draft, F5 reconnect, explicit send")
-            return
-        expect("已连接")
-        os.write(master, b"/dots\r")
-        expect("dot:demo.team")
-        os.write(master, b"/help\r")
-        expect("/attach")
-        os.write(master, b"/help\r")
-        os.write(master, "测试终端\r".encode())
-        expect("已发送")
-        assert writes[-1][2]["content"]["text"] == "测试终端"
-        assert not named_requests, "primary TUI send re-opened a named Dot"
-        expect("received")
-        os.write(master, b"\x03")
-        assert proc.wait(timeout=3) == 0
-        print("PASS: dot TUI startup, help, Chinese message, poll, exit")
-    finally:
-        if proc.poll() is None:
-            proc.terminate()
-            proc.wait(timeout=3)
-        os.close(master)
-
-
-
 def check_help(exe, tmp):
     # No credentials, network access or listener should be needed for help.
     Path(tmp, "auth.json").write_text("{malformed")
@@ -258,7 +196,10 @@ def check_help(exe, tmp):
                          "dot_upload", "dot_download", "dot_react", "dot_read", "dot_typing"]:
                 assert term in doc, (prefix, flag, term)
             if not prefix:
-                assert "/attach" in doc and "/reply" in doc and "/older" in doc
+                assert "--id" in doc and "WebSocket" in doc and "F6" in doc
+    for args in ([], ["--id", "demo:opaque.id"]):
+        bad = subprocess.run([exe, *args], env=env, capture_output=True, timeout=8)
+        assert bad.returncode != 0 and b"Invalid DOT_ACCESS_TOKEN" in bad.stderr, bad.stderr
     Path(tmp, "auth.json").unlink()
     print("PASS: CLI help, MCP tools and login precedence documentation")
 
@@ -271,12 +212,6 @@ if __name__ == "__main__":
         env = dict(DOT_MOCK_PORT=str(backend.server_port), DOT_PORT="0", DOT_UPLOAD_DIR=tmp)
         exe = os.environ.get("DOT_BIN", "target/release/dot")
         check_help(exe, tmp)
-        terminal(exe, env)
-        writes.clear()
-        messages.clear()
-        terminal(exe, env, recover=True)
-        writes.clear()
-        messages.clear()
         proc = subprocess.Popen([exe, "dot-server"], env=env, stdout=subprocess.PIPE, text=True)
         try:
             url = proc.stdout.readline().strip()
