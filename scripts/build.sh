@@ -9,6 +9,8 @@ export RUSTUP_TOOLCHAIN=${RUSTUP_TOOLCHAIN:-1.101.0}
 export CARGO_TARGET_DIR="$root/target/native"
 export STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
+# Upstream CI also increases the Rust test thread stack for TUI fixtures.
+export RUST_MIN_STACK=${RUST_MIN_STACK:-16777216}
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 mkdir -p target/release
 if [[ ${GITHUB_ACTIONS:-} == true ]]; then
