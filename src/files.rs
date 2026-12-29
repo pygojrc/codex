@@ -73,6 +73,10 @@ impl Input {
                 .uploads
                 .as_ref()
                 .context("Set DOT_UPLOAD_DIR or supply base64")?;
+            ensure!(
+                !n.eq_ignore_ascii_case("auth.json"),
+                "Refusing to upload a login file"
+            );
             let path = dir.join(&n);
             let mut opts = std::fs::OpenOptions::new();
             opts.read(true);
@@ -155,7 +159,7 @@ impl Client {
                 .as_str()
                 .strip_prefix(&self.base)
                 .context("Invalid file URL")?;
-            self.req(Method::GET, path)
+            self.authorize(self.req(Method::GET, path))?
         } else {
             self.http.get(url)
         };

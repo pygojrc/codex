@@ -271,3 +271,31 @@ mod tests {
         assert!(parse("dot_history", json!({})).is_ok());
     }
 }
+
+#[test]
+fn help_matches_tools_and_examples() {
+    let help = include_str!("../docs/dot-server.txt");
+    for (tool, _, params, _) in TOOLS {
+        let start = format!("  {tool} ");
+        let section = help
+            .split_once(&start)
+            .expect("missing tool in help")
+            .1
+            .split("\n  dot_")
+            .next()
+            .unwrap();
+        for param in *params {
+            assert!(
+                section.contains(param) || *param == "dot_id",
+                "undocumented {tool}.{param}"
+            );
+        }
+        let mut examples = 0;
+        for example in section.lines().filter_map(|l| l.strip_prefix("    {")) {
+            let value = serde_json::from_str(&format!("{{{example}")).unwrap();
+            parse(tool, value).unwrap();
+            examples += 1;
+        }
+        assert!(examples > 0, "no example for {tool}");
+    }
+}

@@ -187,6 +187,25 @@ def terminal(exe, env):
         os.close(master)
 
 
+
+def check_help(exe, tmp):
+    # No credentials, network access or listener should be needed for help.
+    Path(tmp, "auth.json").write_text("{malformed")
+    env = {"CODEX_HOME": tmp, "DOT_PORT": "invalid", "DOT_ACCESS_TOKEN": "invalid"}
+    for prefix in [[], ["dot-server"]]:
+        for flag in ["-h", "--help"]:
+            doc = subprocess.check_output([exe, *prefix, flag], env=env, timeout=3, text=True)
+            for term in ["~/.codex/auth.json", "CODEX_HOME", "DOT_ACCESS_TOKEN",
+                         "http://127.0.0.1:8787/mcp", "tools/call", "tools/list",
+                         "dot_list", "dot_info", "dot_history", "dot_send", "dot_wait",
+                         "dot_upload", "dot_download", "dot_react", "dot_read", "dot_typing"]:
+                assert term in doc, (prefix, flag, term)
+            if not prefix:
+                assert "/attach" in doc and "/reply" in doc and "/older" in doc
+    Path(tmp, "auth.json").unlink()
+    print("PASS: CLI help, MCP tools and login precedence documentation")
+
+
 if __name__ == "__main__":
     with TemporaryDirectory() as tmp, ThreadingHTTPServer(("127.0.0.1", 0), Fixture) as backend:
         Path(tmp, "note.txt").write_text("hello file")
@@ -194,6 +213,7 @@ if __name__ == "__main__":
         threading.Thread(target=backend.serve_forever, daemon=True).start()
         env = dict(DOT_MOCK_PORT=str(backend.server_port), DOT_PORT="0", DOT_UPLOAD_DIR=tmp)
         exe = os.environ.get("DOT_BIN", "target/release/dot")
+        check_help(exe, tmp)
         terminal(exe, env)
         writes.clear()
         messages.clear()

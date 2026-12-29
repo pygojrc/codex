@@ -1,0 +1,25 @@
+用法
+  dot                      进入终端聊天，默认打开主 Dot
+  dot dot-server           启动本机 HTTP MCP 服务
+  dot -h, --help           显示完整文档
+  dot dot-server -h        只看服务、工具参数与调用示例
+  dot --version            查看版本
+
+终端聊天
+  Enter 发送，PgUp/PgDn 滚动，Ctrl+C 或 /quit 退出。
+  /help              查看快捷帮助，Esc 关闭
+  /dots              列出 Dot 名称和 ID
+  /use ID            选择指定 Dot
+  /primary           切回主 Dot
+  /older             加载上一页消息
+  /refresh           重新拉取最新消息，默认每 3 秒轮询
+  /read              标记已加载的最新消息为已读
+  /reply 消息ID      引用消息，随后输入正文并回车
+  /attach 文件名     从 DOT_UPLOAD_DIR 添加文件或图片，可重复
+  /clear             取消待发送的附件和引用
+  /react 消息ID 👍   添加表情，省略表情可取消
+  //文本             发送以一个斜杠开头的文本
+
+  示例：DOT_UPLOAD_DIR="$HOME/dot-outbox" dot
+  先把允许发送的图片放入该目录，在 TUI 输入 /attach photo.png 回车，
+  然后输入消息回车。只发附件时再按一次 Enter。

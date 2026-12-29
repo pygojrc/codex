@@ -1,0 +1,68 @@
+Dot Server · Streamable HTTP MCP
+  dot dot-server                       默认 http://127.0.0.1:8787/mcp
+  DOT_PORT=9999 dot dot-server         指定端口，0 表示自动分配
+  dot dot-server -h, --help            显示本文档，不启动监听
+
+  在 MCP 客户端选择 Streamable HTTP，URL 填入启动时输出的地址。
+  只绑定 127.0.0.1，免认证。其他本机进程也能读写消息。
+  请勿做公网转发。Ctrl+C 停止。无状态 POST，仅返回 JSON，无 SSE 订阅。
+
+登录与附件
+  非空 DOT_ACCESS_TOKEN 优先，覆盖值无效时直接报错。
+  未覆盖时读取 $CODEX_HOME/auth.json，默认 ~/.codex/auth.json。
+  仅接受 Codex 的 ChatGPT 文件登录。API Key 和系统钥匙串不适用。
+  同账号令牌由 Codex 更新后自动重读；更换账号需重启。
+  未登录可连接 MCP 并列出工具。不要向工具传入登录凭据。
+  DOT_UPLOAD_DIR 为可选的专用附件目录，默认禁止按文件名读取本机文件。
+  仅允许直接子文件。拒绝隐藏文件、符号链接、auth.json 和目录。
+  示例：DOT_UPLOAD_DIR="$HOME/dot-outbox" dot dot-server
+
+工具参数
+  方括号表示可选。除 dot_list 外均支持可选 dot_id，省略时使用主 Dot。
+  显式选择共享 Dot 可能打开私聊。下面各行 JSON 是 arguments 示例。
+
+  dot_list  列出可用的 Dot
+    {}
+  dot_info  查看房间、名称、已读状态
+    {"dot_id":"my-dot"}
+  dot_history  每页 20 条；[before] 与 [after] 二选一，均可省略
+    [reply_root_message_id] 只看某个回复线程。用 prev_cursor 向前翻页。
+    {"before":"older-cursor"}
+  dot_send  [text]、[files]、[file_ids] 至少提供一项
+    [reply_to] 引用消息；[wait_seconds] 0..120 秒，默认 0 只等发送回执。
+    [request_id] UUID。回执不明时先查历史，重试须复用相同 ID 和附件 ID。
+    {"text":"你好","wait_seconds":30}
+    {"reply_to":"m1","text":"请看附件","files":[{"name":"photo.png"},{"name":"note.txt"}]}
+    {"file_ids":["f1"]}
+  dot_wait  after 为消息 ID；[wait_seconds] 0..120 秒，默认 30 秒
+    {"after":"m1","wait_seconds":30}
+  dot_upload  file 包含 name 和可选 base64，返回同房间可用的 file_id
+    {"file":{"name":"note.txt","base64":"SGVsbG8="}}
+  dot_download  file_id 指定房间附件。返回 Base64，不自动写盘
+    {"file_id":"f1"}
+  dot_react  message_id 指定消息，省略 emoji 可取消表情
+    {"message_id":"m1","emoji":"👍"}
+  dot_read  last_read_at 使用历史消息的 RFC3339 时间 created_at
+    {"last_read_at":"2026-12-30T01:02:03Z"}
+  dot_typing  发送一次正在输入的心跳
+    {}
+
+  单次最多 10 个附件，直接上传数据合计不超过 20 MiB。
+  用 files 直接上传，或先 dot_upload 再以 file_ids 发送。普通文件受上游支持限制。
+  dot_send 等待时返回 sent、replies。超时用 sent.id 调 dot_wait，避免重发。
+  返回的是房间内后续消息，可能包含其他对话。读取 result.content[0].text 中的 JSON。
+
+HTTP 调用示例（须另开终端，默认端口）
+  rpc() {
+    curl -sS http://127.0.0.1:8787/mcp \
+      -H 'Content-Type: application/json' \
+      -H 'Accept: application/json, text/event-stream' \
+      -H 'MCP-Protocol-Version: 2025-11-25' --data-binary "$1"
+  }
+  rpc '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25","capabilities":{},"clientInfo":{"name":"example","version":"1"}}}'
+  rpc '{"jsonrpc":"2.0","method":"notifications/initialized"}'
+  rpc '{"jsonrpc":"2.0","id":2,"method":"tools/list"}'
+  rpc '{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"dot_history","arguments":{}}}'
+
+文档
+  https://github.com/pygojrc/codex/blob/dot/README.md

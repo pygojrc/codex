@@ -1,6 +1,7 @@
 //! Dot transport adapted from OpenAI Codex tui/src/dot/transport{,/catalog}.rs.
 //! The upstream service validates credentials. Local hints only bind the client
 //! to the same account, room and participant across successive operations.
+mod login;
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
 use reqwest::{Client as Http, Method, RequestBuilder, Response};
@@ -21,6 +22,7 @@ pub struct Client {
 }
 
 struct Login {
+    file: Option<std::path::PathBuf>,
     token: String,
     account: String,
     user: String,
@@ -52,9 +54,7 @@ pub fn field<'a>(v: &'a V, key: &str) -> Result<&'a str> {
 }
 
 impl Login {
-    fn from_env() -> Result<Self> {
-        let token = env::var("DOT_ACCESS_TOKEN")
-            .context("Set DOT_ACCESS_TOKEN to an authorized Dot access token")?;
+    fn parse(token: String) -> Result<Self> {
         let payload = token
             .split('.')
             .nth(1)
@@ -77,6 +77,7 @@ impl Login {
             .as_str()
             .map(str::to_owned);
         Ok(Self {
+            file: None,
             token,
             account,
             user,
@@ -155,12 +156,7 @@ impl Client {
             builder = builder.no_proxy();
             (format!("http://127.0.0.1:{port}"), None)
         } else {
-            (
-                API.to_string(),
-                env::var_os("DOT_ACCESS_TOKEN")
-                    .map(|_| Login::from_env())
-                    .transpose()?,
-            )
+            (API.to_string(), Login::load()?)
         };
         let uploads = env::var_os("DOT_UPLOAD_DIR")
             .filter(|s| !s.is_empty())
@@ -182,20 +178,26 @@ impl Client {
     }
 
     pub fn req(&self, method: Method, path: &str) -> RequestBuilder {
-        let r = self.http.request(method, format!("{}{path}", self.base));
+        self.http.request(method, format!("{}{path}", self.base))
+    }
+    pub fn logged_out(&self) -> bool {
+        self.login.is_none() && self.base == API
+    }
+    pub fn authorize(&self, r: RequestBuilder) -> Result<RequestBuilder> {
         if let Some(auth) = &self.login {
-            r.bearer_auth(&auth.token)
-                .header("ChatGPT-Account-Id", &auth.account)
-        } else {
-            r
+            return Ok(r
+                .bearer_auth(auth.current_token()?)
+                .header("ChatGPT-Account-Id", &auth.account));
         }
+        ensure!(
+            !self.logged_out(),
+            "未登录。请使用 Codex 文件登录或配置 DOT_ACCESS_TOKEN 后重启。"
+        );
+        Ok(r)
     }
     pub async fn json(&self, req: RequestBuilder) -> Result<V> {
-        ensure!(
-            self.login.is_some() || self.base != API,
-            "未登录。请配置 DOT_ACCESS_TOKEN 并重新启动。"
-        );
-        let r = req
+        let r = self
+            .authorize(req)?
             .send()
             .await
             .map_err(|_| anyhow::anyhow!("Dot request failed or timed out"))?;
@@ -421,6 +423,7 @@ mod tests {
     use super::*;
     fn login() -> Login {
         Login {
+            file: None,
             account: "selected".into(),
             user: "personal".into(),
             token: String::new(),

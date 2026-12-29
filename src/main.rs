@@ -17,21 +17,38 @@ async fn main() -> Result<()> {
             let port = env::var("DOT_PORT")
                 .unwrap_or_else(|_| "8787".into())
                 .parse()?;
-            if env::var_os("DOT_MOCK_PORT").is_none() && env::var_os("DOT_ACCESS_TOKEN").is_none() {
+            let client = Arc::new(Client::new()?);
+            if client.logged_out() {
                 eprintln!("No Dot login. MCP discovery is available, messaging disabled.");
             }
-            mcp::serve(Arc::new(Client::new()?), port).await
+            mcp::serve(client, port).await
         }
         [cmd] if cmd == "--version" => {
             println!("dot {}", env!("CARGO_PKG_VERSION"));
             Ok(())
         }
-        [cmd] if cmd == "--help" || cmd == "-h" => {
-            println!(
-                "dot             Open Dot TUI\ndot dot-server  Streamable HTTP MCP on 127.0.0.1:$DOT_PORT/mcp (default 8787)\nDOT_ACCESS_TOKEN: authorized upstream login. DOT_UPLOAD_DIR: optional dedicated file inbox."
-            );
-            Ok(())
-        }
-        _ => bail!("Usage: dot [dot-server | --help | --version]"),
+        [flag] if flag == "-h" || flag == "--help" => help(true),
+        [cmd, flag] if cmd == "dot-server" && (flag == "-h" || flag == "--help") => help(false),
+        _ => bail!("Usage: dot [dot-server] [-h | --help]"),
     }
+}
+
+fn help(full: bool) -> Result<()> {
+    use std::io::{self, Write};
+    let mut out = io::stdout().lock();
+    let title = if full { "dot" } else { "dot dot-server" };
+    let mut print = || -> io::Result<()> {
+        writeln!(out, "{title} {}\n", env!("CARGO_PKG_VERSION"))?;
+        if full {
+            out.write_all(include_bytes!("../docs/dot.txt"))?;
+            writeln!(out)?;
+        }
+        out.write_all(include_bytes!("../docs/dot-server.txt"))
+    };
+    if let Err(e) = print()
+        && e.kind() != io::ErrorKind::BrokenPipe
+    {
+        return Err(e.into());
+    }
+    Ok(())
 }

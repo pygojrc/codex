@@ -47,6 +47,7 @@ jobs:
           name="dot-$VERSION-linux-x86_64"
           mkdir "$name"
           cp target/release/dot README.md LICENSE NOTICE "$name/"
+          cp -r docs "$name/"
           echo "$GITHUB_SHA" > "$name/COMMIT"
           (cd "$name" && sha256sum dot > SHA256SUMS && ./dot --version)
           tar -czf "$name.tar.gz" "$name"
@@ -60,4 +61,4 @@ jobs:
           asset="dot-$VERSION-linux-x86_64.tar.gz"
           gh release create "dot-v$VERSION" "$asset" "$asset.sha256" \
             --target "$GITHUB_SHA" --title "Dot $VERSION · Linux x64" \
-            --notes 'Standalone Dot terminal chat and local HTTP MCP. Linux x86_64 with glibc and OpenSSL 3. Run `./dot` for the TUI or `./dot dot-server` for unauthenticated loopback MCP at `http://127.0.0.1:8787/mcp`. Local processes can use your account while the server is active. Set DOT_ACCESS_TOKEN for upstream access. Unit and local simulated-backend tests only. See README.md for usage and limitations.'
+            --notes 'Standalone Dot terminal chat and local HTTP MCP. Linux x86_64 with glibc and OpenSSL 3. Run `./dot` for the TUI or `./dot dot-server` for unauthenticated loopback MCP at `http://127.0.0.1:8787/mcp`. Local processes can use your account while the server is active. Reads the local Codex ChatGPT login from `~/.codex/auth.json` or `$CODEX_HOME/auth.json` by default. A nonempty `DOT_ACCESS_TOKEN` overrides it. Run `./dot -h` or `./dot dot-server -h` for the complete guide and MCP examples. Unit and local simulated-backend tests only. See README.md for usage and limitations.'
