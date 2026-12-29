@@ -9,8 +9,24 @@ use anyhow::{Result, bail};
 use client::Client;
 use std::{env, sync::Arc};
 
-#[tokio::main]
-async fn main() -> Result<()> {
+fn main() -> Result<()> {
+    // Match the official arg0 main/worker stack sizes without installing CLI aliases.
+    const STACK: usize = 16 * 1024 * 1024;
+    std::thread::Builder::new()
+        .name("dot-main".into())
+        .stack_size(STACK)
+        .spawn(|| {
+            tokio::runtime::Builder::new_multi_thread()
+                .thread_stack_size(STACK)
+                .enable_all()
+                .build()?
+                .block_on(run())
+        })?
+        .join()
+        .unwrap_or_else(|panic| std::panic::resume_unwind(panic))
+}
+
+async fn run() -> Result<()> {
     codex_build_info::initialize!();
     let args = env::args().skip(1).collect::<Vec<_>>();
     match args.as_slice() {

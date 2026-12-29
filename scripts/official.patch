@@ -34,8 +34,8 @@
          }
 -        if start_in_agents_overview {
 +        if let Some(target) = crate::DOT_TARGET.get() {
-+            anyhow::ensure!(start_in_agents_overview && !pending_startup_thread_start, "Dot requires threadless startup");
-+            anyhow::ensure!(app.config.features.enabled(codex_features::Feature::TuiDots), "Dot is disabled in this configuration");
++            color_eyre::eyre::ensure!(start_in_agents_overview && !pending_startup_thread_start, "Dot requires threadless startup");
++            color_eyre::eyre::ensure!(app.config.features.enabled(codex_features::Feature::TuiDots), "Dot is disabled in this configuration");
 +            app.discover_dot_for_agents(&app_server);
 +            app.request_dot(&app_server, target.clone(), crate::dot::OpenOrigin::Conversation);
 +        } else if start_in_agents_overview {

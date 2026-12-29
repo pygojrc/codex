@@ -11,7 +11,12 @@ export STABLE_GIT_COMMIT="$(git rev-parse HEAD)"
 export CARGO_INCREMENTAL=0 CARGO_PROFILE_DEV_DEBUG=0
 export CARGO_BUILD_JOBS=${CARGO_BUILD_JOBS:-4}
 mkdir -p target/release
-work=$(mktemp -d "$root/target/official.XXXXXXXX")
+if [[ ${GITHUB_ACTIONS:-} == true ]]; then
+    work="$root/target/upstream"
+    mkdir "$work"
+else
+    work=$(mktemp -d "$root/target/official.XXXXXXXX")
+fi
 trap 'rm -rf -- "$work"' EXIT
 if ! git cat-file -e "$upstream^{commit}" 2>/dev/null; then
     git fetch --no-tags --depth=1 https://github.com/pygojrc/codex.git "$upstream"

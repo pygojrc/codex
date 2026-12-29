@@ -11,7 +11,7 @@ permissions:
 
 concurrency:
   group: dot-linux-x64-release
-  cancel-in-progress: false
+  cancel-in-progress: true
 
 jobs:
   release:
@@ -32,6 +32,11 @@ jobs:
           [[ "$version" =~ ^[0-9]+\.[0-9]+\.[0-9]+$ ]]
           test "$(git log -1 --format=%s)" = "Release dot-v$version for Linux x64"
           echo "VERSION=$version" >> "$GITHUB_ENV"
+      - uses: actions/cache/restore@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        with:
+          path: target/native
+          key: dot-linux-1.101-cfbdbdc-${{ github.sha }}
+          restore-keys: dot-linux-1.101-cfbdbdc-
       - name: Compile and test
         run: |
           set -euo pipefail
@@ -39,9 +44,15 @@ jobs:
           export CARGO_NET_GIT_FETCH_WITH_CLI=true
           export CARGO_BUILD_JOBS=4
           bash scripts/build.sh test
+          python3 tests/native_tui.py target/release/dot
           python3 -m venv "$RUNNER_TEMP/test-env"
           "$RUNNER_TEMP/test-env/bin/python" -m pip install 'mcp==2.4.1'
           "$RUNNER_TEMP/test-env/bin/python" tests/e2e.py
+      - uses: actions/cache/save@668228422ae6a00e4ad889ee87cd7109ec5666a7
+        if: failure()
+        with:
+          path: target/native
+          key: dot-linux-1.101-cfbdbdc-${{ github.sha }}
       - name: Package and verify
         run: |
           set -euo pipefail

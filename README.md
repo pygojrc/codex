@@ -26,6 +26,7 @@
 
 ```sh
 bash scripts/build.sh test
+python3 tests/native_tui.py target/release/dot
 python3 -m venv target/venv
 target/venv/bin/pip install mcp==2.4.1
 target/venv/bin/python tests/e2e.py
