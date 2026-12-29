@@ -13,7 +13,7 @@ import subprocess
 import threading
 import uuid
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
-from urllib.parse import parse_qs, urlsplit
+from urllib.parse import parse_qs, urlsplit, unquote
 from tempfile import TemporaryDirectory
 
 import httpx2
@@ -22,13 +22,20 @@ from mcp.client.streamable_http import streamable_http_client
 
 room = str(uuid.uuid4())
 root = "/messaging/rooms/" + room
-dot = {"id": "my-dot", "display_name": "Dot", "messaging_room_id": room}
+dot = {"id": "dot:demo.team/alpha+==?x#1", "display_name": "Dot", "messaging_room_id": room}
 timestamp = "2026-12-30T01:02:03Z"
 png = base64.b64decode("iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAQAAAC1HAwCAAAAC0lEQVR42mNk+A8AAQUBAScY42YAAAAASUVORK5CYII=")
 messages = []
 uploads = []
 writes = []
 active = True
+primary = dot
+entries = [dict(dot, is_primary=True)]
+named_requests = []
+shared = {"id": "team:shared/a?#", "display_name":"Shared", "scope":"shared"}
+shared_room = str(uuid.uuid4())
+dm_path = "/messaging/dots/"
+
 
 
 def message(mid, who, text):
@@ -50,11 +57,19 @@ class Fixture(BaseHTTPRequestHandler):
         u = urlsplit(self.path)
         q = parse_qs(u.query)
         if u.path == "/tbo/primary":
-            return self.reply({"profile": dot})
-        if u.path == "/tbo/my-dot":
-            return self.reply(dot)
+            return self.reply({"profile": primary})
+        if u.path.startswith("/tbo/"):
+            named_requests.append(self.path)
+            assert len(u.path.split("/")) == 3 and not u.query and not u.fragment
+            for item in [dot, shared]:
+                if unquote(u.path[5:]) == item["id"]:
+                    return self.reply(item)
+            return self.reply({}, 404)
+        if u.path == "/messaging/rooms/" + shared_room:
+            return self.reply(dict(id=shared_room, aeon_id=shared["id"], membership_status="active",
+                                   members=[dict(account_user_id="viewer"), dict(account_user_id="bot", aeon_id=shared["id"])]))
         if u.path == "/tbo":
-            return self.reply({"items": [dot], "cursor": None if "cursor" in q else "p2"})
+            return self.reply({"items": entries, "cursor": None if "cursor" in q else "p2"})
         if u.path == root:
             return self.reply(dict(id=room, aeon_id=dot["id"], membership_status="active" if active else "removed",
                                    members=[dict(account_user_id="viewer"), dict(account_user_id="bot", aeon_id=dot["id"])]))
@@ -79,6 +94,10 @@ class Fixture(BaseHTTPRequestHandler):
     def do_POST(self):
         data = self.rfile.read(int(self.headers.get("Content-Length", "0")))
         assert "Authorization" not in self.headers
+        if self.path.startswith(dm_path):
+            assert self.path.endswith("/dm") and self.path.count("/") == 4
+            assert unquote(self.path[len(dm_path):-3]) == shared["id"]
+            return self.reply({"id": shared_room})
         if self.path == root + "/files":
             assert 'name="file"' in data.decode("latin1")
             uploads.append(data)
@@ -100,7 +119,7 @@ class Fixture(BaseHTTPRequestHandler):
 
 
 async def exercise(url):
-    global active
+    global active, primary, entries
     async with httpx2.AsyncClient(trust_env=False, timeout=10) as http:
         assert (await http.post(url, headers={"Origin": "https://invalid.example"}, json={})).status_code == 403
         assert (await http.post(url, headers={"Host": "invalid.example"}, json={})).status_code == 403
@@ -118,7 +137,22 @@ async def exercise(url):
                     return json.loads(res.content[0].text) if not bad else res.content[0].text
 
                 assert len((await call("dot_list"))["items"]) == 1
-                assert (await call("dot_info", dot_id="my-dot"))["id"] == "my-dot"
+                assert (await call("dot_info"))["id"] == dot["id"]
+                assert (await call("dot_info", dot_id=dot["id"]))["id"] == dot["id"]
+                assert (await call("dot_info", dot_id=shared["id"]))["room_id"] == shared_room
+                primary = {"id": dot["id"]}
+                assert (await call("dot_info"))["room_id"] == room
+                primary = None
+                assert (await call("dot_info"))["id"] == dot["id"]
+                entries = [dict(dot, is_primary=False), shared]
+                assert "/use" in await call("dot_info", bad=True)
+                entries = [dict(dot, is_primary=True)]
+                primary = dict(dot, messaging_room_id="bad:room")
+                assert "messaging_room_id" in await call("dot_info", bad=True)
+                primary = dot
+                for bad_id in ["", ".", "..", "a\u0000b"]:
+                    await call("dot_info", dot_id=bad_id, bad=True)
+                print("PASS: opaque Dot ID, named/shared paths, catalog fallback, ambiguous selection, room errors")
                 assert (await call("dot_history", before="older"))["items"][0]["id"] == "old"
                 assert (await call("dot_history", reply_root_message_id="old"))["items"][0]["id"] == "child"
                 await call("dot_history", bad=True, before="x", after="y")
@@ -126,10 +160,10 @@ async def exercise(url):
                 await call("dot_send", bad=True, files=[{"name": "link"}])
                 await call("dot_send", bad=True, files=[{"name": "bad.png", "base64": "YWJj"}])
                 assert not uploads and not writes
-                result = await call("dot_send", text="hello", reply_to="old", wait_seconds=3,
+                result = await call("dot_send", text="hello", reply_to="reply:1/x+=", wait_seconds=3,
                                     files=[dict(name="photo.png", base64=base64.b64encode(png).decode()), dict(name="note.txt")])
                 assert result["replies"][0]["content"]["text"] == "received"
-                assert writes[-1][2]["reply_to"]["message_id"] == "old"
+                assert writes[-1][2]["reply_to"]["message_id"] == "reply:1/x+="
                 assert [x["file_id"] for x in writes[-1][2]["content"]["attachments"]] == ["f1", "f2"]
                 assert png in uploads[0] and b"hello file" in uploads[1]
                 assert (await call("dot_wait", after="m0", wait_seconds=1))["items"][0]["id"] == "m0r"
@@ -140,7 +174,8 @@ async def exercise(url):
                 assert writes[-1][2]["content"]["attachments"][0]["file_id"] == "f3"
                 assert base64.b64decode((await call("dot_download", file_id="f1"))["base64"]) == png
                 await call("dot_download", bad=True, file_id="f2")
-                await call("dot_react", message_id="m0r", emoji="👍")
+                await call("dot_react", message_id="msg:reply/1?#", emoji="👍")
+                assert unquote(writes[-1][1].split("/")[-2]) == "msg:reply/1?#"
                 await call("dot_react", message_id="m0r")
                 assert writes[-1][0] == "DELETE"
                 await call("dot_read", last_read_at=timestamp)
@@ -153,7 +188,10 @@ async def exercise(url):
 
 
 
-def terminal(exe, env):
+def terminal(exe, env, recover=False):
+    global primary
+    if recover:
+        primary = dict(dot, messaging_room_id="bad:room")
     master, slave = pty.openpty()
     termios.tcsetwinsize(slave, (32, 115))
     proc = subprocess.Popen([exe], stdin=slave, stdout=slave, stderr=slave,
@@ -169,13 +207,32 @@ def terminal(exe, env):
                     return
         raise AssertionError((label, out[-350:]))
     try:
+        if recover:
+            expect("messaging_room_id")
+            os.write(master, b"draft-123\r")
+            expect("草稿已保留")
+            assert not writes
+            primary = dot
+            os.write(master, b"\x1b[15~")
+            expect("已连接")
+            assert not writes
+            os.write(master, b"\r")
+            expect("已发送")
+            assert len(writes) == 1 and writes[0][2]["content"]["text"] == "draft-123"
+            os.write(master, b"\x03")
+            assert proc.wait(timeout=3) == 0
+            print("PASS: TUI connection failure, preserved draft, F5 reconnect, explicit send")
+            return
         expect("已连接")
+        os.write(master, b"/dots\r")
+        expect("dot:demo.team")
         os.write(master, b"/help\r")
         expect("/attach")
         os.write(master, b"/help\r")
         os.write(master, "测试终端\r".encode())
         expect("已发送")
         assert writes[-1][2]["content"]["text"] == "测试终端"
+        assert not named_requests, "primary TUI send re-opened a named Dot"
         expect("received")
         os.write(master, b"\x03")
         assert proc.wait(timeout=3) == 0
@@ -215,6 +272,9 @@ if __name__ == "__main__":
         exe = os.environ.get("DOT_BIN", "target/release/dot")
         check_help(exe, tmp)
         terminal(exe, env)
+        writes.clear()
+        messages.clear()
+        terminal(exe, env, recover=True)
         writes.clear()
         messages.clear()
         proc = subprocess.Popen([exe, "dot-server"], env=env, stdout=subprocess.PIPE, text=True)

@@ -8,7 +8,8 @@
 终端聊天
   Enter 发送，PgUp/PgDn 滚动，Ctrl+C 或 /quit 退出。
   /help              查看快捷帮助，Esc 关闭
-  /dots              列出 Dot 名称和 ID
+  F5                 断连时重试主 Dot，保留文本草稿，连接后需按 Enter 发送
+  /dots              查看 Dot 名称、主 Dot 标记和 ID，Esc 返回
   /use ID            选择指定 Dot
   /primary           切回主 Dot
   /older             加载上一页消息

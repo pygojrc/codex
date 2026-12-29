@@ -1,5 +1,5 @@
 //! Derived from Codex tui/src/dot/upload.rs. Never send login headers to storage.
-use crate::client::{Client, Room, bounded, field, id};
+use crate::client::{Client, Room, bounded, field, file_id};
 use anyhow::{Context, Result, bail, ensure};
 use base64::{Engine, engine::general_purpose::STANDARD};
 use reqwest::{
@@ -122,7 +122,7 @@ fn location(base: &str, link: &str) -> Result<(Url, bool)> {
                 "/estuary/content" | "/estuary/content/" | "/estuary/decryption_proxy"
             ) || path
                 .strip_prefix("/estuary/public_content/enc/")
-                .is_some_and(|p| id(p).is_ok()),
+                .is_some_and(|p| file_id(p).is_ok()),
             "Refused content path"
         );
         url.set_path(&format!("{}{path}", root.path().trim_end_matches('/')));
@@ -146,11 +146,11 @@ impl Client {
             .multipart(Form::new().part("file", part))
             .timeout(Duration::from_secs(180));
         let v = self.json(r).await?;
-        Ok(id(field(&v, "id")?)?.to_owned())
+        Ok(file_id(field(&v, "id")?)?.to_owned())
     }
     pub async fn download(&self, room: &Room, file: &str) -> Result<V> {
         let v = self
-            .get(&format!("{}/files/{}", room.path, id(file)?))
+            .get(&format!("{}/files/{}", room.path, file_id(file)?))
             .await?;
         ensure!(v["id"] == file, "File mismatch");
         let (url, first) = location(&self.base, field(&v, "download_url")?)?;

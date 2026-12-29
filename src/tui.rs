@@ -29,6 +29,8 @@ struct View {
     files: Vec<String>,
     reply: Option<String>,
     status: String,
+    connection_error: Option<String>,
+    directory: Option<Vec<String>>,
     scroll: usize,
     help: bool,
 }
@@ -37,11 +39,14 @@ enum ResultView {
     History(V, bool),
     Sent(V),
     Notice(String),
+    Directory(Vec<String>),
 }
 impl View {
     fn apply(&mut self, v: ResultView) {
         match v {
             ResultView::Load(room, page) => {
+                self.connection_error = None;
+                self.directory = None;
                 self.room = Some(room);
                 self.messages.clear();
                 self.files.clear();
@@ -61,6 +66,11 @@ impl View {
                 self.status = "已发送".into();
             }
             ResultView::Notice(msg) => self.status = msg,
+            ResultView::Directory(rows) => {
+                self.directory = Some(rows);
+                self.scroll = 0;
+                self.status = "用 /use ID 选择，Esc 关闭列表".into();
+            }
         }
     }
     fn merge(&mut self, mut p: V, older: bool) {
@@ -108,7 +118,7 @@ impl View {
         if self.room.is_none() {
             lines.push(Line::from("  Dot · 终端聊天").cyan().bold());
             lines.push(Line::from(
-                "  /primary 连接主 Dot    /dots 查看列表    /help 查看帮助",
+                "  F5 重试主 Dot    /dots 查看列表    /use ID 选择 Dot",
             ));
             lines.push(Line::from("  请勿在聊天栏粘贴账号凭据。").dark_gray());
         }
@@ -144,6 +154,29 @@ impl View {
                 lines.push(Line::from(format!("  {line}")));
             }
             lines.push(Line::default());
+        }
+        if self.room.is_none()
+            && let Some(error) = &self.connection_error
+        {
+            for part in textwrap::wrap(&clean(error), width) {
+                lines.push(Line::from(format!("  {part}")).red());
+            }
+        }
+        if let Some(entries) = &self.directory {
+            lines.clear();
+            lines.push(
+                Line::from("  Dot 目录   ★ 主 Dot    /use ID 选择    Esc 返回")
+                    .cyan()
+                    .bold(),
+            );
+            if entries.is_empty() {
+                lines.push(Line::from("  未找到可用的 Dot"));
+            }
+            for row in entries {
+                for part in textwrap::wrap(row, width) {
+                    lines.push(Line::from(format!("  {part}")));
+                }
+            }
         }
         if self.help {
             lines = vec![
@@ -202,8 +235,11 @@ impl View {
 }
 
 async fn open(c: &Client, dot: Option<&str>) -> Result<ResultView> {
-    let r = Arc::new(c.room(dot).await?);
-    let p = c.history(&r, None, None, None).await?;
+    let r = Arc::new(c.room(dot).await.context("连接 Dot 失败")?);
+    let p = c
+        .history(&r, None, None, None)
+        .await
+        .context("加载聊天记录失败")?;
     Ok(ResultView::Load(r, p))
 }
 async fn action(
@@ -222,24 +258,21 @@ async fn action(
     }
     if cmd == "/dots" {
         let list = c.list().await?;
-        return Ok(ResultView::Notice(
-            list["items"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .map(|d| {
-                    format!(
-                        "{} ({})",
-                        d["display_name"].as_str().unwrap_or(""),
-                        d["id"].as_str().unwrap_or("")
-                    )
-                })
-                .collect::<Vec<_>>()
-                .join(" · "),
-        ));
+        let rows = list["items"]
+            .as_array()
+            .context("无效的 Dot 目录")?
+            .iter()
+            .map(|d| {
+                let mark = if d["is_primary"] == true { "★ " } else { "" };
+                let name = clean(d["display_name"].as_str().unwrap_or("Dot"));
+                let id = clean(d["id"].as_str().unwrap_or(""));
+                format!("{mark}{name}    /use {id}")
+            })
+            .collect();
+        return Ok(ResultView::Directory(rows));
     }
-    let room = room.context("请先用 /primary 或 /use ID 连接")?;
-    let mut args = json!({"dot_id":room.info["id"]});
+    let room = room.context("当前未连接，按 F5 重试主 Dot")?;
+    let mut args = json!({});
     let op = match cmd.as_str() {
         "/older" | "/refresh" => {
             let older = cmd == "/older";
@@ -282,7 +315,7 @@ async fn action(
             "dot_send"
         }
     };
-    let mut v = c.call(op, args).await?;
+    let mut v = c.in_room(op, args, &room).await?;
     if op == "dot_send" {
         Ok(ResultView::Sent(v["sent"].take()))
     } else {
@@ -310,17 +343,24 @@ async fn events(c: Arc<Client>, terminal: &mut ratatui::DefaultTerminal) -> Resu
     let mut refresh = Instant::now();
     let mut dirty = true;
     let mut background = false;
+    let mut opening = true;
     loop {
         if job.as_ref().is_some_and(|j| j.is_finished()) {
             match job.take().unwrap().await? {
                 Ok(v) => view.apply(v),
                 Err(e) => {
-                    view.status = format!("{e:#}");
+                    if opening && view.room.is_none() {
+                        view.connection_error = Some(format!("{e:#}"));
+                        view.status = "未连接，按 F5 重试主 Dot 或输入 /dots 查看列表".into();
+                    } else {
+                        view.status = format!("{e:#}");
+                    }
                     if view.input.is_empty() {
                         view.input = std::mem::take(&mut pending);
                     }
                 }
             }
+            opening = false;
             pending.clear();
             background = false;
             dirty = true;
@@ -360,7 +400,21 @@ async fn events(c: Arc<Client>, terminal: &mut ratatui::DefaultTerminal) -> Resu
             KeyCode::Char('c') if key.modifiers.contains(KeyModifiers::CONTROL) => break,
             KeyCode::PageUp => view.scroll = view.scroll.saturating_add(8),
             KeyCode::PageDown => view.scroll = view.scroll.saturating_sub(8),
-            KeyCode::Esc => view.help = false,
+            KeyCode::Esc => {
+                view.help = false;
+                if view.directory.take().is_some() {
+                    view.status.clear();
+                    view.scroll = 0;
+                }
+            }
+            KeyCode::F(5) if view.room.is_none() && job.is_none() => {
+                view.help = false;
+                view.directory = None;
+                view.status = "重新连接主 Dot…".into();
+                let client = c.clone();
+                opening = true;
+                job = Some(tokio::spawn(async move { open(&client, None).await }));
+            }
             KeyCode::Backspace => {
                 view.input.pop();
             }
@@ -378,6 +432,12 @@ async fn events(c: Arc<Client>, terminal: &mut ratatui::DefaultTerminal) -> Resu
                         task.abort();
                     }
                     background = false;
+                }
+                if view.room.is_none()
+                    && (!view.input.starts_with('/') || view.input.starts_with("//"))
+                {
+                    view.status = "未发送，草稿已保留。按 F5 重试主 Dot，连接后再按 Enter".into();
+                    continue;
                 }
                 let cmd = std::mem::take(&mut view.input);
                 if cmd.trim().is_empty() && view.files.is_empty() {
@@ -405,6 +465,10 @@ async fn events(c: Arc<Client>, terminal: &mut ratatui::DefaultTerminal) -> Resu
                     _ => {}
                 }
                 view.help = false;
+                opening = cmd == "/primary" || cmd.starts_with("/use ");
+                if cmd != "/dots" {
+                    view.directory = None;
+                }
                 if cmd == "/older" {
                     view.scroll = view.scroll.saturating_add(8);
                 }

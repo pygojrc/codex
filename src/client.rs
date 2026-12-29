@@ -36,16 +36,36 @@ pub struct Room {
     pub viewer: String,
 }
 
-pub fn id(s: &str) -> Result<&str> {
+pub fn file_id(s: &str) -> Result<&str> {
     ensure!(
         !s.is_empty()
             && s.len() <= 256
             && s.bytes()
                 .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
-        "Invalid identifier"
+        "Invalid attachment file_id"
     );
     Ok(s)
 }
+// Dot and message IDs are opaque. Encode them only where they become URL segments.
+pub fn opaque<'a>(value: &'a str, kind: &str) -> Result<&'a str> {
+    ensure!(
+        !value.trim().is_empty()
+            && !matches!(value, "." | "..")
+            && !value.chars().any(char::is_control),
+        "Invalid {kind}"
+    );
+    Ok(value)
+}
+
+fn endpoint(base: &str, segments: &[&str]) -> Result<reqwest::Url> {
+    let mut url = reqwest::Url::parse(base)?;
+    url.path_segments_mut()
+        .map_err(|_| anyhow::anyhow!("Invalid Dot API base"))?
+        .pop_if_empty()
+        .extend(segments);
+    Ok(url)
+}
+
 pub fn field<'a>(v: &'a V, key: &str) -> Result<&'a str> {
     v[key]
         .as_str()
@@ -180,6 +200,9 @@ impl Client {
     pub fn req(&self, method: Method, path: &str) -> RequestBuilder {
         self.http.request(method, format!("{}{path}", self.base))
     }
+    pub fn segments(&self, method: Method, parts: &[&str]) -> Result<RequestBuilder> {
+        Ok(self.http.request(method, endpoint(&self.base, parts)?))
+    }
     pub fn logged_out(&self) -> bool {
         self.login.is_none() && self.base == API
     }
@@ -224,7 +247,7 @@ impl Client {
     pub async fn get(&self, path: &str) -> Result<V> {
         self.json(self.req(Method::GET, path)).await
     }
-    pub async fn list(&self) -> Result<V> {
+    async fn catalog(&self) -> Result<Vec<V>> {
         let mut cursor = None::<String>;
         let mut seen = HashSet::new();
         let mut ids = HashSet::new();
@@ -239,7 +262,7 @@ impl Client {
             let page = self.json(r).await?;
             for x in page["items"].as_array().context("Missing catalog")? {
                 if x["status"] != "deleting" && ids.insert(field(x, "id")?.to_owned()) {
-                    items.push(json!({"id":x["id"],"display_name":x["display_name"],"is_primary":x["is_primary"],"scope":x["scope"],"status":x["status"],"is_paused":x["is_paused"]}));
+                    items.push(x.clone());
                 }
             }
             let Some(c) = page["cursor"].as_str() else {
@@ -251,8 +274,60 @@ impl Client {
             );
             cursor = Some(c.to_owned());
         }
+        Ok(items)
+    }
+    pub async fn list(&self) -> Result<V> {
+        let mut entries = self.catalog().await.context("读取 Dot 目录")?;
+        if entries.iter().all(|x| x["is_primary"].is_null())
+            && let Ok(data) = self.get("/tbo/primary").await
+            && let Some(dot) = data
+                .get("profile")
+                .filter(|d| d["status"] != "deleting" && d["id"].is_string())
+        {
+            entries.retain(|d| d["id"] != dot["id"]);
+            let mut primary = dot.clone();
+            primary["is_primary"] = json!(true);
+            entries.insert(0, primary);
+        }
+        let items:Vec<_>=entries.iter().map(|x|json!({"id":x["id"],"display_name":x["display_name"],"is_primary":x["is_primary"],"scope":x["scope"],"status":x["status"],"is_paused":x["is_paused"]})).collect();
         Ok(json!({"items":items}))
     }
+
+    async fn named(&self, name: &str) -> Result<V> {
+        let req = self.segments(Method::GET, &["tbo", opaque(name, "dot_id")?])?;
+        let entry = self.json(req).await.context("读取指定 Dot")?;
+        ensure!(entry["id"] == name, "指定 Dot 的 ID 与返回结果不一致");
+        Ok(entry)
+    }
+
+    async fn primary(&self) -> Result<V> {
+        let mut entry = self.get("/tbo/primary").await.context("读取主 Dot")?["profile"].take();
+        if entry.is_null() {
+            let mut primary = self
+                .catalog()
+                .await
+                .context("查找目录中的主 Dot")?
+                .into_iter()
+                .filter(|d| d["is_primary"] == true);
+            entry = primary
+                .next()
+                .context("没有主 Dot。用 /dots 查看，再用 /use ID 选择")?;
+            ensure!(
+                primary.next().is_none(),
+                "主 Dot 不唯一。用 /dots 查看，再用 /use ID 选择"
+            );
+        }
+        if entry["messaging_room_id"].is_null()
+            && entry["scope"] != "shared"
+            && entry["status"] != "deleting"
+        {
+            return self
+                .named(field(&entry, "id").context("主 Dot 缺少 profile.id")?)
+                .await;
+        }
+        Ok(entry)
+    }
+
     pub async fn room(&self, chosen: Option<&str>) -> Result<Room> {
         let viewer = self
             .viewer
@@ -263,29 +338,48 @@ impl Client {
                     Ok("viewer".into())
                 }
             })
-            .await?;
-        let entry = if let Some(name) = chosen {
-            self.get(&format!("/tbo/{}", id(name)?)).await?
-        } else {
-            self.get("/tbo/primary").await?["profile"].take()
+            .await
+            .context("核对登录账号")?;
+        let entry = match chosen {
+            Some(name) => self.named(name).await?,
+            None => self.primary().await?,
         };
-        let dot = id(field(&entry, "id").context("No Dot available")?)?;
-        ensure!(
-            chosen.is_none_or(|s| s == dot) && entry["status"] != "deleting",
-            "Dot changed or unavailable"
-        );
+        let dot = opaque(
+            field(&entry, "id").context("Dot 缺少 profile.id")?,
+            "profile.id",
+        )?;
+        ensure!(entry["status"] != "deleting", "Dot 正在删除");
         let room_id = if entry["scope"] == "shared" {
             ensure!(chosen.is_some(), "Choose a shared Dot explicitly");
             let dm = self
-                .json(self.req(Method::POST, &format!("/messaging/dots/{dot}/dm")))
+                .json(self.segments(Method::POST, &["messaging", "dots", dot, "dm"])?)
                 .await?;
-            field(&dm, "id")?.to_owned()
+            field(&dm, "id")
+                .context("共享 Dot 缺少私聊房间 ID")?
+                .to_owned()
         } else {
             field(&entry, "messaging_room_id")?.to_owned()
         };
-        Uuid::parse_str(id(&room_id)?)?;
+        self.verify_room(dot, &room_id, viewer, &entry).await
+    }
+
+    pub async fn recheck_room(&self, room: &Room) -> Result<Room> {
+        let checked = self
+            .verify_room(
+                field(&room.info, "id")?,
+                field(&room.info, "room_id")?,
+                &room.viewer,
+                &room.info,
+            )
+            .await?;
+        ensure!(checked.bot == room.bot, "Dot 房间成员已改变，请重新连接");
+        Ok(checked)
+    }
+
+    async fn verify_room(&self, dot: &str, room_id: &str, viewer: &str, entry: &V) -> Result<Room> {
+        Uuid::parse_str(room_id).context("无效的房间 ID (messaging_room_id)，应为 UUID")?;
         let path = format!("/messaging/rooms/{room_id}");
-        let r = self.get(&path).await?;
+        let r = self.get(&path).await.context("加载 Dot 房间")?;
         ensure!(
             r["id"] == room_id && r["aeon_id"] == dot && r["membership_status"] == "active",
             "Dot room changed or inactive"
@@ -307,12 +401,12 @@ impl Client {
             "account_user_id",
         )?
         .to_owned();
-        ensure!(&bot != viewer, "Invalid Dot member");
+        ensure!(bot != viewer, "Invalid Dot member");
         let info = json!({"id":dot,"display_name":entry["display_name"],"room_id":room_id,"last_read_at":r["last_read_at"],"read_receipts":r["read_receipts"],"is_paused":entry["is_paused"]});
         Ok(Room {
             path,
             info,
-            viewer: viewer.clone(),
+            viewer: viewer.to_owned(),
             bot,
         })
     }
@@ -363,7 +457,7 @@ impl Client {
             .collect();
         let mut body = json!({"content":{"text":text,"attachments":attachments},"request_id":request,"idempotency_token":request});
         if let Some(parent) = reply {
-            body["reply_to"] = json!({"message_id":id(parent)?});
+            body["reply_to"] = json!({"message_id":opaque(parent,"reply_to")?});
         }
         let sent = self
             .json(

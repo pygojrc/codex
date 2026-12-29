@@ -1,4 +1,4 @@
-use crate::client::{Client, Room, field, id};
+use crate::client::{Client, Room, field, file_id, opaque};
 use crate::files::{Input, MAX};
 use anyhow::{Context, Result, bail, ensure};
 use reqwest::Method;
@@ -157,6 +157,19 @@ impl Client {
             return self.list().await;
         }
         let room = self.room(a.dot_id.as_deref()).await?;
+        self.perform(name, a, room).await
+    }
+
+    pub async fn in_room(&self, name: &str, args: V, room: &Room) -> Result<V> {
+        let a = parse(name, args)?;
+        ensure!(
+            a.dot_id.is_none(),
+            "Cannot redirect a connected TUI operation"
+        );
+        self.perform(name, a, self.recheck_room(room).await?).await
+    }
+
+    async fn perform(&self, name: &str, a: Args, room: Room) -> Result<V> {
         match name {
             "dot_info" => Ok(room.info),
             "dot_history" => {
@@ -189,10 +202,10 @@ impl Client {
                     "Supply text or attachments, at most 10"
                 );
                 for item in &ids {
-                    id(item)?;
+                    file_id(item)?;
                 }
                 if let Some(parent) = &a.reply_to {
-                    id(parent)?;
+                    opaque(parent, "reply_to")?;
                 }
                 let mut total = 0;
                 let mut parts = Vec::new();
@@ -224,16 +237,23 @@ impl Client {
                 Ok(result)
             }
             "dot_react" => {
-                let path = format!("{}/messages/{}/reactions", room.path, id(&a.message_id)?);
+                let segments = [
+                    "messaging",
+                    "rooms",
+                    field(&room.info, "room_id")?,
+                    "messages",
+                    opaque(&a.message_id, "message_id")?,
+                    "reactions",
+                ];
                 let r = if let Some(emoji) = a.emoji {
                     ensure!(
                         !emoji.trim().is_empty() && emoji.len() <= 128,
                         "Invalid emoji"
                     );
-                    self.req(Method::POST, &path)
+                    self.segments(Method::POST, &segments)?
                         .json(&json!({"reaction":emoji}))
                 } else {
-                    self.req(Method::DELETE, &path)
+                    self.segments(Method::DELETE, &segments)?
                 };
                 self.json(r).await?;
                 Ok(json!({"ok":true}))
