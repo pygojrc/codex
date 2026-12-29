@@ -1,81 +1,90 @@
-<p align="center"><strong>Codex CLI</strong> is a coding agent from OpenAI that runs locally on your computer.
-<p align="center">
-  <img src="https://github.com/openai/codex/blob/main/.github/codex-cli-splash.png" alt="Codex CLI splash" width="80%" />
-</p>
-</br>
-If you want Codex in your code editor (VS Code, Cursor, Windsurf), <a href="https://developers.openai.com/codex/ide">install in your IDE.</a>
-</br>If you want the desktop app experience, run <code>codex app</code> or visit <a href="https://chatgpt.com/codex?app-landing-page=true">the Codex App page</a>.
-</br>If you are looking for the <em>cloud-based agent</em> from OpenAI, <strong>Codex Web</strong>, go to <a href="https://chatgpt.com/codex">chatgpt.com/codex</a>.</p>
+# Dot
 
----
+独立的 Rust 终端聊天工具，附带本机 HTTP MCP 服务。两个入口共用同一套 Dot 通信代码。基于 OpenAI Codex 的 [Dot 传输代码](https://github.com/openai/codex/tree/cfbdbdcc4a6308425c91e70d30fca332f1bdd530/codex-rs/tui/src/dot) 改写，保留 Apache-2.0 许可。界面经过重写，独立于 Codex CLI、App Server、Agent、模型目录、Hook、遥测和自动更新。
 
-## Quickstart
+## 运行
 
-### Installing and running Codex CLI
+在 Linux 上编译需要稳定版 Rust、C 编译器、pkg-config 和 OpenSSL 开发包。在本项目目录运行以下命令。
 
-Run the following on Mac or Linux to install Codex CLI:
-
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | sh
+```sh
+cargo build --release --locked
+./target/release/dot
+./target/release/dot dot-server
 ```
 
-Run the following on Windows to install Codex CLI:
+前台 TUI 和 HTTP 服务可在两个终端分别运行。解压二进制包后可直接用 `./dot` 和 `./dot dot-server`。若没有同名程序，可用 `cargo install --path . --locked` 安装到用户的 Cargo bin 目录。Graphviz 也提供 `dot`，先用 `type -a dot` 确认路径。
 
-```shell
-powershell -ExecutionPolicy ByPass -c "irm https://chatgpt.com/codex/install.ps1 | iex"
+**账号与权限**
+
+本机 MCP 无需认证。上游服务要求账号有 Dot 权限。此版本只接受启动进程时显式提供的 `DOT_ACCESS_TOKEN`，需要该账号获授权的 Dot 服务访问令牌，包含账号和用户标识。普通模型 API Key 不能代替。请使用本机秘密管理器注入环境变量，不要把令牌写进命令行、仓库、MCP 参数或聊天框。程序不自动读取浏览器、Codex 登录文件或其他进程的凭据，不提供登录或续期功能。令牌过期需要更新后重启。未配置时可以打开 TUI、连接 MCP 和列出工具，不能访问账号。
+
+| 环境变量 | 作用 |
+|---|---|
+| DOT_PORT | 默认 8787，设为 0 可自动分配空闲端口 |
+| DOT_UPLOAD_DIR | 可选。专用待发送文件夹。仅允许直接子文件，拒绝隐藏文件、符号链接和目录。默认不能通过路径读取文件 |
+| DOT_MOCK_PORT | 仅供测试。只访问指定的本机模拟端口，忽略上游令牌。正常使用请取消设置 |
+
+## 终端聊天
+
+打开后连接主 Dot。Enter 发送，Ctrl+C 或 `/quit` 退出。支持中文输入、粘贴、退格和 PgUp/PgDn 滚动。每 3 秒轮询最新一页，仅在进程内保留所加载的历史。
+
+| 操作 | 命令 |
+|---|---|
+| 查看帮助 | `/help`，按 Esc 关闭 |
+| 列出、选择、返回主 Dot | `/dots`、`/use ID`、`/primary` |
+| 历史 | `/older`、`/refresh` |
+| 引用、添加附件 | `/reply 消息ID`、`/attach 文件名`，随后输入消息并回车，也可空消息发送附件 |
+| 清除待发送的附件和引用 | `/clear` |
+| 添加或取消表情 | `/react 消息ID 👍`、`/react 消息ID` |
+| 标记最新消息已读 | `/read` |
+
+## HTTP MCP
+
+在客户端选择 Streamable HTTP，地址为 `http://127.0.0.1:8787/mcp`。采用无状态 POST 和 JSON 响应，支持协议版本 2025-11-25、2025-06-18、2025-03-26。无需本机令牌，不提供 SSE 订阅。服务只绑定 IPv4 回环地址，检查 Host、Origin 及请求类型。**本机其他进程也能读写消息并发送指定目录中的文件。** 避免在共享主机运行或使用反向代理、端口转发。只给上传目录放置允许发送的文件。
+
+| 工具 | 说明 |
+|---|---|
+| dot_list | 枚举 Dot |
+| dot_info | 查看房间、已读信息 |
+| dot_history | 每页 20 条，支持 before、after 或按 reply_root_message_id 过滤 |
+| dot_send | 发送 text、files、file_ids，支持 reply_to、request_id 和 wait_seconds |
+| dot_wait | 从 after 开始等新回复，默认 30 秒，最多 120 秒 |
+| dot_upload | 上传单个 file，返回同房间可用的 file_id |
+| dot_download | 用 file_id 获取附件和 Base64 内容，不写入磁盘 |
+| dot_react | 传 message_id 和 emoji，省略 emoji 取消表情 |
+| dot_read | 传历史消息的 created_at 作为 last_read_at |
+| dot_typing | 发送一次输入状态心跳 |
+
+除 dot_list 外均可用 dot_id 选择目标，省略时使用主 Dot。显式选择共享 Dot 会向上游请求打开私聊房间。dot_wait 和 dot_send 的等待结果表示该房间出现的新消息，并不保证与本次发送一一对应。超时后使用 dot_wait 继续等待，避免重复发送。
+
+示例请求用于已初始化的 MCP 客户端。示例中 report.txt 位于专用上传目录，图片也可通过同样方式添加。传入 Base64 时使用 `{"name":"note.txt","base64":"SGVsbG8="}`。
+
+```json
+{
+  "jsonrpc": "2.0",
+  "id": 5,
+  "method": "tools/call",
+  "params": {
+    "name": "dot_send",
+    "arguments": {
+      "text": "请总结这份报告",
+      "files": [{"name": "report.txt"}],
+      "wait_seconds": 30
+    }
+  }
+}
 ```
 
-The standalone installers download from `https://releases.openai.com/codex` by default and fall back to GitHub Releases if a metadata or asset download is unavailable. To force GitHub Releases, set `CODEX_INSTALLER_USE_RELEASES_OPENAI_COM` to `false` (`0` and `no` are also accepted):
+发送最多 10 个附件，单次直接上传合计不超过 20 MiB。上传时识别 PNG、JPEG、GIF、WebP、HEIC 和 HEIF 文件头。普通文件也使用同一个 multipart 接口，上游是否接受取决于部署和账号。发送回执不确定时，客户端按原请求 ID 回查最新历史。重试前先查历史，保留相同的 request_id、内容和 file_ids，避免重复上传和发布。
 
-```shell
-curl -fsSL https://chatgpt.com/codex/install.sh | CODEX_INSTALLER_USE_RELEASES_OPENAI_COM=false sh
+## 验证范围
+
+```sh
+cargo fmt --check
+cargo clippy --release --all-targets --locked -- -D warnings
+cargo test --release --locked
+cargo build --release --locked
+uv run --with 'mcp==2.4.1' python tests/e2e.py
 ```
 
-```powershell
-$env:CODEX_INSTALLER_USE_RELEASES_OPENAI_COM='false'; irm https://chatgpt.com/codex/install.ps1 | iex
-```
-
-Codex CLI can also be installed via the following package managers:
-
-```shell
-# Install using npm
-npm install -g @openai/codex
-```
-
-```shell
-# Install using Homebrew
-brew install --cask codex
-```
-
-Then simply run `codex` to get started.
-
-<details>
-<summary>You can also go to the <a href="https://github.com/openai/codex/releases/latest">latest GitHub Release</a> and download the appropriate binary for your platform.</summary>
-
-Each GitHub Release contains many executables, but in practice, you likely want one of these:
-
-- macOS
-  - Apple Silicon/arm64: `codex-aarch64-apple-darwin.tar.gz`
-  - x86_64 (older Mac hardware): `codex-x86_64-apple-darwin.tar.gz`
-- Linux
-  - x86_64: `codex-x86_64-unknown-linux-musl.tar.gz`
-  - arm64: `codex-aarch64-unknown-linux-musl.tar.gz`
-
-Each archive contains a single entry with the platform baked into the name (e.g., `codex-x86_64-unknown-linux-musl`), so you likely want to rename it to `codex` after extracting it.
-
-</details>
-
-### Using Codex with your ChatGPT plan
-
-Run `codex` and select **Sign in with ChatGPT**. We recommend signing into your ChatGPT account to use Codex as part of your Plus, Pro, Business, Edu, or Enterprise plan. [Learn more about what's included in your ChatGPT plan](https://help.openai.com/en/articles/11369540-codex-in-chatgpt).
-
-You can also use Codex with an API key, but this requires [additional setup](https://developers.openai.com/codex/auth#sign-in-with-an-api-key).
-
-## Docs
-
-- [**Codex Documentation**](https://developers.openai.com/codex)
-- [**Contributing**](./docs/contributing.md)
-- [**Installing & building**](./docs/install.md)
-- [**Open source fund**](./docs/open-source-fund.md)
-
-This repository is licensed under the [Apache-2.0 License](LICENSE).
+集成测试在 Linux 伪终端运行实际二进制，并用 Python MCP SDK 连接本机 HTTP 服务。模拟后端验证协议、分页、引用、图片和普通文件、回执恢复与错误处理。没有使用真实账号发送消息。此分支没有完整复刻 Codex 的 WebSocket 实时订阅、图片像素预览、自动化卡片与登录刷新。后端接口可能变化。

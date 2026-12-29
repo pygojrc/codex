@@ -1,0 +1,463 @@
+//! Dot transport adapted from OpenAI Codex tui/src/dot/transport{,/catalog}.rs.
+//! The upstream service validates credentials. Local hints only bind the client
+//! to the same account, room and participant across successive operations.
+use anyhow::{Context, Result, bail, ensure};
+use base64::{Engine, engine::general_purpose::URL_SAFE_NO_PAD};
+use reqwest::{Client as Http, Method, RequestBuilder, Response};
+use serde_json::{Value as V, json};
+use std::{collections::HashSet, env, time::Duration};
+use tokio::sync::OnceCell;
+use uuid::Uuid;
+
+const API: &str = "https://chatgpt.com/backend-api";
+const LIMIT: usize = 8 * 1024 * 1024;
+
+pub struct Client {
+    pub http: Http,
+    pub base: String,
+    login: Option<Login>,
+    viewer: OnceCell<String>,
+    pub uploads: Option<std::path::PathBuf>,
+}
+
+struct Login {
+    token: String,
+    account: String,
+    user: String,
+    workspace_user: Option<String>,
+}
+
+pub struct Room {
+    pub path: String,
+    pub info: V,
+    pub bot: String,
+    pub viewer: String,
+}
+
+pub fn id(s: &str) -> Result<&str> {
+    ensure!(
+        !s.is_empty()
+            && s.len() <= 256
+            && s.bytes()
+                .all(|b| b.is_ascii_alphanumeric() || b"-_".contains(&b)),
+        "Invalid identifier"
+    );
+    Ok(s)
+}
+pub fn field<'a>(v: &'a V, key: &str) -> Result<&'a str> {
+    v[key]
+        .as_str()
+        .filter(|s| !s.is_empty())
+        .with_context(|| format!("Missing {key}"))
+}
+
+impl Login {
+    fn from_env() -> Result<Self> {
+        let token = env::var("DOT_ACCESS_TOKEN")
+            .context("Set DOT_ACCESS_TOKEN to an authorized Dot access token")?;
+        let payload = token
+            .split('.')
+            .nth(1)
+            .context("Expected a Dot access token")?;
+        let data: V = serde_json::from_slice(
+            &URL_SAFE_NO_PAD
+                .decode(payload)
+                .context("Invalid access token")?,
+        )?;
+        let claims = &data["https://api.openai.com/auth"];
+        ensure!(
+            claims["chatgpt_account_is_fedramp"] != true,
+            "Unsupported account"
+        );
+        let user = field(claims, "chatgpt_user_id")
+            .or_else(|_| field(claims, "user_id"))?
+            .to_owned();
+        let account = field(claims, "chatgpt_account_id")?.to_owned();
+        let workspace_user = claims["chatgpt_account_user_id"]
+            .as_str()
+            .map(str::to_owned);
+        Ok(Self {
+            token,
+            account,
+            user,
+            workspace_user,
+        })
+    }
+    fn viewer(&self, data: &V) -> Result<String> {
+        let all = &data["accounts"];
+        let entry = if let Some(list) = all.as_array() {
+            let mut iter = list.iter().filter(|x| x["id"] == self.account);
+            let account = iter.next().context("Account missing")?;
+            ensure!(iter.next().is_none(), "Ambiguous account");
+            account
+        } else {
+            let order = data["account_ordering"]
+                .as_array()
+                .context("Missing account ordering")?;
+            let names: HashSet<_> = order.iter().filter_map(V::as_str).collect();
+            ensure!(
+                names.len() == order.len()
+                    && names
+                        .iter()
+                        .all(|n| *n != "default" && all[*n]["account"]["account_id"] == *n)
+                    && all
+                        .as_object()
+                        .context("Invalid inventory")?
+                        .iter()
+                        .all(|(k, v)| v["account"]["account_id"]
+                            .as_str()
+                            .is_some_and(|n| (k == "default" || k == n) && names.contains(n))),
+                "Incomplete account inventory"
+            );
+            &all[&self.account]
+        };
+        let a = entry.get("account").unwrap_or(entry);
+        ensure!(
+            entry["can_access_with_session"] != false
+                && a["is_deactivated"] != true
+                && a["is_fedramp_compliant_workspace"] != true
+                && a["workspace_backend_origin"] != "https://gov.chatgpt.com",
+            "Account unavailable"
+        );
+        match a["structure"].as_str() {
+            Some("personal") => Ok(self.user.clone()),
+            Some("workspace") => self
+                .workspace_user
+                .clone()
+                .context("Missing workspace membership"),
+            _ => bail!("Unsupported account structure"),
+        }
+    }
+}
+
+pub async fn bounded(mut r: Response, max: usize) -> Result<Vec<u8>> {
+    let mut out = Vec::new();
+    while let Some(chunk) = r
+        .chunk()
+        .await
+        .map_err(|_| anyhow::anyhow!("Interrupted response"))?
+    {
+        ensure!(out.len() + chunk.len() <= max, "Response too large");
+        out.extend_from_slice(&chunk);
+    }
+    Ok(out)
+}
+
+impl Client {
+    pub fn new() -> Result<Self> {
+        let mut builder = Http::builder()
+            .user_agent(concat!("dot/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .connect_timeout(Duration::from_secs(10))
+            .timeout(Duration::from_secs(30));
+        let (base, login) = if let Ok(port) = env::var("DOT_MOCK_PORT") {
+            let port = port.parse::<u16>()?;
+            builder = builder.no_proxy();
+            (format!("http://127.0.0.1:{port}"), None)
+        } else {
+            (
+                API.to_string(),
+                env::var_os("DOT_ACCESS_TOKEN")
+                    .map(|_| Login::from_env())
+                    .transpose()?,
+            )
+        };
+        let uploads = env::var_os("DOT_UPLOAD_DIR")
+            .filter(|s| !s.is_empty())
+            .map(std::fs::canonicalize)
+            .transpose()?;
+        if let Some(ref dir) = uploads {
+            ensure!(
+                dir.is_dir() && dir.parent().is_some(),
+                "Choose a dedicated upload directory"
+            );
+        }
+        Ok(Self {
+            http: builder.build()?,
+            base,
+            login,
+            viewer: OnceCell::new(),
+            uploads,
+        })
+    }
+
+    pub fn req(&self, method: Method, path: &str) -> RequestBuilder {
+        let r = self.http.request(method, format!("{}{path}", self.base));
+        if let Some(auth) = &self.login {
+            r.bearer_auth(&auth.token)
+                .header("ChatGPT-Account-Id", &auth.account)
+        } else {
+            r
+        }
+    }
+    pub async fn json(&self, req: RequestBuilder) -> Result<V> {
+        ensure!(
+            self.login.is_some() || self.base != API,
+            "未登录。请配置 DOT_ACCESS_TOKEN 并重新启动。"
+        );
+        let r = req
+            .send()
+            .await
+            .map_err(|_| anyhow::anyhow!("Dot request failed or timed out"))?;
+        let status = r.status();
+        if !status.is_success() {
+            if status.as_u16() == 401 {
+                bail!("Dot HTTP 401; renew your authorized login and restart");
+            }
+            if status.as_u16() == 503
+                && let Ok(bytes) = bounded(r, 65536).await
+                && let Ok(v) = serde_json::from_slice::<V>(&bytes)
+                && v["detail"]["code"] == "aeon_reaction_delivery_unconfirmed"
+            {
+                bail!("Reaction stored, delivery unconfirmed");
+            }
+            bail!("Dot HTTP {}", status.as_u16());
+        }
+        let raw = bounded(r, LIMIT).await?;
+        if raw.is_empty() {
+            return Ok(json!({}));
+        }
+        serde_json::from_slice(&raw).context("Invalid Dot response")
+    }
+    pub async fn get(&self, path: &str) -> Result<V> {
+        self.json(self.req(Method::GET, path)).await
+    }
+    pub async fn list(&self) -> Result<V> {
+        let mut cursor = None::<String>;
+        let mut seen = HashSet::new();
+        let mut ids = HashSet::new();
+        let mut items = vec![];
+        loop {
+            let mut r = self
+                .req(Method::GET, "/tbo")
+                .query(&[("limit", "25"), ("include_room_preview", "false")]);
+            if let Some(c) = cursor {
+                r = r.query(&[("cursor", c)]);
+            }
+            let page = self.json(r).await?;
+            for x in page["items"].as_array().context("Missing catalog")? {
+                if x["status"] != "deleting" && ids.insert(field(x, "id")?.to_owned()) {
+                    items.push(json!({"id":x["id"],"display_name":x["display_name"],"is_primary":x["is_primary"],"scope":x["scope"],"status":x["status"],"is_paused":x["is_paused"]}));
+                }
+            }
+            let Some(c) = page["cursor"].as_str() else {
+                break;
+            };
+            ensure!(
+                seen.len() < 100 && seen.insert(c.to_owned()),
+                "Repeated or excessive catalog cursor"
+            );
+            cursor = Some(c.to_owned());
+        }
+        Ok(json!({"items":items}))
+    }
+    pub async fn room(&self, chosen: Option<&str>) -> Result<Room> {
+        let viewer = self
+            .viewer
+            .get_or_try_init(|| async {
+                if let Some(auth) = &self.login {
+                    auth.viewer(&self.get("/wham/accounts/check").await?)
+                } else {
+                    Ok("viewer".into())
+                }
+            })
+            .await?;
+        let entry = if let Some(name) = chosen {
+            self.get(&format!("/tbo/{}", id(name)?)).await?
+        } else {
+            self.get("/tbo/primary").await?["profile"].take()
+        };
+        let dot = id(field(&entry, "id").context("No Dot available")?)?;
+        ensure!(
+            chosen.is_none_or(|s| s == dot) && entry["status"] != "deleting",
+            "Dot changed or unavailable"
+        );
+        let room_id = if entry["scope"] == "shared" {
+            ensure!(chosen.is_some(), "Choose a shared Dot explicitly");
+            let dm = self
+                .json(self.req(Method::POST, &format!("/messaging/dots/{dot}/dm")))
+                .await?;
+            field(&dm, "id")?.to_owned()
+        } else {
+            field(&entry, "messaging_room_id")?.to_owned()
+        };
+        Uuid::parse_str(id(&room_id)?)?;
+        let path = format!("/messaging/rooms/{room_id}");
+        let r = self.get(&path).await?;
+        ensure!(
+            r["id"] == room_id && r["aeon_id"] == dot && r["membership_status"] == "active",
+            "Dot room changed or inactive"
+        );
+        let members = r["members"].as_array().context("Missing members")?;
+        let mut human = members.iter().filter(|m| m["aeon_id"].is_null());
+        ensure!(
+            human
+                .next()
+                .is_some_and(|m| m["account_user_id"] == *viewer)
+                && human.next().is_none(),
+            "Room viewer mismatch"
+        );
+        let bot = field(
+            members
+                .iter()
+                .find(|m| m["aeon_id"] == dot)
+                .context("Missing Dot member")?,
+            "account_user_id",
+        )?
+        .to_owned();
+        ensure!(&bot != viewer, "Invalid Dot member");
+        let info = json!({"id":dot,"display_name":entry["display_name"],"room_id":room_id,"last_read_at":r["last_read_at"],"read_receipts":r["read_receipts"],"is_paused":entry["is_paused"]});
+        Ok(Room {
+            path,
+            info,
+            viewer: viewer.clone(),
+            bot,
+        })
+    }
+    pub async fn history(
+        &self,
+        room: &Room,
+        before: Option<&str>,
+        after: Option<&str>,
+        root: Option<&str>,
+    ) -> Result<V> {
+        ensure!(
+            before.is_none() || after.is_none(),
+            "Choose before or after"
+        );
+        let mut r = self
+            .req(Method::GET, &format!("{}/messages", room.path))
+            .query(&[("limit", "20")]);
+        for (key, val) in [
+            ("before", before),
+            ("after", after),
+            ("reply_root_message_id", root),
+        ] {
+            if let Some(s) = val {
+                ensure!(!s.is_empty() && s.len() <= 1024, "Invalid cursor");
+                r = r.query(&[(key, s)]);
+            }
+        }
+        let page = self.json(r).await?;
+        let raw = page["items"].as_array().context("Missing messages")?;
+        let mut prev = page["prev_cursor"].clone();
+        if prev.is_null() && raw.len() == 20 {
+            prev = raw[0]["id"].clone();
+        }
+        let items: Vec<_> = raw.iter().filter_map(|m| room.message(m)).collect();
+        Ok(json!({"items":items,"prev_cursor":prev,"next_cursor":page["next_cursor"]}))
+    }
+    pub async fn send(
+        &self,
+        room: &Room,
+        text: &str,
+        ids: &[String],
+        reply: Option<&str>,
+        request: Uuid,
+    ) -> Result<V> {
+        let attachments: Vec<_> = ids
+            .iter()
+            .map(|x| json!({"type":"file","file_id":x}))
+            .collect();
+        let mut body = json!({"content":{"text":text,"attachments":attachments},"request_id":request,"idempotency_token":request});
+        if let Some(parent) = reply {
+            body["reply_to"] = json!({"message_id":id(parent)?});
+        }
+        let sent = self
+            .json(
+                self.req(Method::POST, &format!("{}/messages", room.path))
+                    .json(&body),
+            )
+            .await;
+        let matches = |m: &V| {
+            m["request_id"] == request.to_string() && m["sender"] == "me" && m["id"].is_string()
+        };
+        if let Ok(ref msg) = sent
+            && let Some(m) = room.message(msg)
+            && matches(&m)
+        {
+            return Ok(m);
+        }
+        if let Ok(page) = self.history(room, None, None, None).await
+            && let Some(m) = page["items"]
+                .as_array()
+                .and_then(|items| items.iter().find(|m| matches(m)))
+        {
+            return Ok(m.clone());
+        }
+        let reason = sent
+            .err()
+            .map(|e| e.to_string())
+            .unwrap_or_else(|| "Mismatched acknowledgement".into());
+        bail!(
+            "{reason}. Send unconfirmed, check history before retrying. request_id={request} file_ids={ids:?}"
+        )
+    }
+}
+impl Room {
+    fn message(&self, m: &V) -> Option<V> {
+        if m["role"] != "user" || !m["deleted_at"].is_null() {
+            return None;
+        }
+        let sender = if m["account_user_id"] == self.bot {
+            "dot"
+        } else if m["account_user_id"] == self.viewer {
+            "me"
+        } else {
+            return None;
+        };
+        let files:Vec<_>=m["content"]["attachments"].as_array().into_iter().flatten().map(|a|
+             json!({"type":a["type"],"file_id":a["file_id"],"name":a["file"]["name"],"mime_type":a["file"]["mime_type"],"thread_id":a["thread_id"]})).collect();
+        Some(
+            json!({"id":m["id"].as_str()?,"sender":sender,"content":{"text":m["content"]["text"],"attachments":files},
+         "created_at":m["created_at"],"updated_at":m["updated_at"],"reply_to":m["reply_to"]["message_id"],
+         "reply_root_message_id":m["reply_root_message_id"],"request_id":m["request_id"],"reactions":m["reactions"]}),
+        )
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn login() -> Login {
+        Login {
+            account: "selected".into(),
+            user: "personal".into(),
+            token: String::new(),
+            workspace_user: Some("membership".into()),
+        }
+    }
+    #[test]
+    fn account_scope() {
+        let a = login();
+        let mut v = json!({"accounts":[{"id":"selected","structure":"personal"}]});
+        assert_eq!(a.viewer(&v).unwrap(), "personal");
+        v["accounts"][0]["structure"] = json!("workspace");
+        assert_eq!(a.viewer(&v).unwrap(), "membership");
+        v["accounts"][0]["can_access_with_session"] = json!(false);
+        assert!(a.viewer(&v).is_err());
+    }
+    #[test]
+    fn map_inventory_must_match() {
+        let a = login();
+        let mut v = json!({"accounts":{"selected":{"account":{"account_id":"selected","structure":"personal"}}},"account_ordering":["selected"]});
+        assert_eq!(a.viewer(&v).unwrap(), "personal");
+        v["account_ordering"] = json!(["another"]);
+        assert!(a.viewer(&v).is_err());
+    }
+    #[test]
+    fn filter_messages() {
+        let room = Room {
+            info: V::Null,
+            bot: "dot".into(),
+            viewer: "human".into(),
+            path: String::new(),
+        };
+        let mut m = json!({"id":"m","role":"user","account_user_id":"other"});
+        assert!(room.message(&m).is_none());
+        m["account_user_id"] = json!("dot");
+        assert_eq!(room.message(&m).unwrap()["sender"], "dot");
+        m["deleted_at"] = json!("2026-12-30T01:02:03Z");
+        assert!(room.message(&m).is_none());
+    }
+}
