@@ -68,8 +68,17 @@ class Fixture(BaseHTTPRequestHandler):
         body = self.rfile.read(int(self.headers.get("Content-length", "0")))
         seen.append((self.command, path))
         status = 200
-        if path.endswith("/wham/accounts/check"):
-            val = {"accounts": [{"id": "account", "structure": "workspace"}]}
+        if path.endswith("/accounts/check"):
+            val = {
+                "accounts": [
+                    {
+                        "id": "account",
+                        "structure": "workspace",
+                        "workspace_backend_origin": "https://chatgpt.com",
+                        "account_routing_override": "NO_CONSTRAINT",
+                    }
+                ]
+            }
         elif path == "/tbo/primary":
             val = {"profile": profile}
         elif path == "/tbo":

@@ -363,19 +363,6 @@ impl Client {
         self.verify_room(dot, &room_id, viewer, &entry).await
     }
 
-    pub async fn recheck_room(&self, room: &Room) -> Result<Room> {
-        let checked = self
-            .verify_room(
-                field(&room.info, "id")?,
-                field(&room.info, "room_id")?,
-                &room.viewer,
-                &room.info,
-            )
-            .await?;
-        ensure!(checked.bot == room.bot, "Dot 房间成员已改变，请重新连接");
-        Ok(checked)
-    }
-
     async fn verify_room(&self, dot: &str, room_id: &str, viewer: &str, entry: &V) -> Result<Room> {
         Uuid::parse_str(room_id).context("无效的房间 ID (messaging_room_id)，应为 UUID")?;
         let path = format!("/messaging/rooms/{room_id}");

@@ -37,7 +37,10 @@ pub async fn run(target: Option<String>) -> Result<()> {
     codex_tui::set_dot_target(target);
     let exit = Box::pin(codex_tui::run_main(
         cli,
-        codex_arg0::Arg0DispatchPaths::default(),
+        codex_arg0::Arg0DispatchPaths {
+            codex_self_exe: Some(std::env::current_exe()?),
+            ..Default::default()
+        },
         codex_config::LoaderOverrides::default(),
         None,
     ))

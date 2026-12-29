@@ -160,15 +160,6 @@ impl Client {
         self.perform(name, a, room).await
     }
 
-    pub async fn in_room(&self, name: &str, args: V, room: &Room) -> Result<V> {
-        let a = parse(name, args)?;
-        ensure!(
-            a.dot_id.is_none(),
-            "Cannot redirect a connected TUI operation"
-        );
-        self.perform(name, a, self.recheck_room(room).await?).await
-    }
-
     async fn perform(&self, name: &str, a: Args, room: Room) -> Result<V> {
         match name {
             "dot_info" => Ok(room.info),

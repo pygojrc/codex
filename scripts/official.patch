@@ -1,6 +1,6 @@
 --- a/tui/src/lib.rs
 +++ b/tui/src/lib.rs
-@@ -155,6 +155,14 @@
+@@ -155,6 +155,15 @@
  mod debug_config;
  mod diff_render;
  mod dot;
@@ -9,6 +9,7 @@
 +static DOT_TARGET: std::sync::OnceLock<Option<String>> = std::sync::OnceLock::new();
 +
 +pub fn set_dot_target(target: Option<String>) {
++    codex_app_server_client::disable_coding_sessions();
 +    let _ = DOT_TARGET.set(target);
 +}
 +
@@ -192,35 +193,52 @@
          {
 --- a/app-server-client/src/lib.rs
 +++ b/app-server-client/src/lib.rs
-@@ -459,6 +459,15 @@
+@@ -20,6 +20,32 @@
+ //! runtime remain bounded; the local consumer event queue is unbounded so
+ //! unread notifications cannot prevent request responses from being delivered.
+ //! Optional MCP progress has a separate bound and coalesces per pending call.
++
++// Only the standalone Dot launcher opts the process into this mode.
++// The shared host is also used by official tests that open a coding thread first.
++static DOT_ONLY: std::sync::OnceLock<()> = std::sync::OnceLock::new();
++
++pub fn disable_coding_sessions() {
++    let _ = DOT_ONLY.set(());
++}
++
++fn check_session_mode(request: &ClientRequest) -> IoResult<()> {
++    if DOT_ONLY.get().is_some()
++        && matches!(
++            request,
++            ClientRequest::ThreadStart { .. }
++                | ClientRequest::ThreadResume { .. }
++                | ClientRequest::ThreadFork { .. }
++                | ClientRequest::TurnStart { .. }
++                | ClientRequest::TurnSteer { .. }
++                | ClientRequest::ReviewStart { .. }
++                | ClientRequest::OneOffCommandExec { .. }
++        )
++    {
++        return Err(IoError::new(ErrorKind::PermissionDenied, "Coding sessions are disabled in Dot"));
++    }
++    Ok(())
++}
+ 
+ mod cloud;
+ pub mod cloud_backend;
+@@ -459,6 +485,7 @@
      /// Callers that expect a concrete response type should usually prefer
      /// [`request_typed`](Self::request_typed).
      pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
-+        if matches!(&request, ClientRequest::ThreadStart { .. }
-+            | ClientRequest::ThreadResume { .. }
-+            | ClientRequest::ThreadFork { .. }
-+            | ClientRequest::TurnStart { .. }
-+            | ClientRequest::TurnSteer { .. }
-+            | ClientRequest::ReviewStart { .. }
-+            | ClientRequest::OneOffCommandExec { .. }) {
-+            return Err(IoError::new(ErrorKind::PermissionDenied, "Coding sessions are disabled in Dot"));
-+        }
++        check_session_mode(&request)?;
          let (response_tx, response_rx) = oneshot::channel();
          self.command_tx
              .send(ClientCommand::Request {
-@@ -644,6 +653,15 @@
+@@ -644,6 +671,7 @@
      }
  
      pub async fn request(&self, request: ClientRequest) -> IoResult<RequestResult> {
-+        if matches!(&request, ClientRequest::ThreadStart { .. }
-+            | ClientRequest::ThreadResume { .. }
-+            | ClientRequest::ThreadFork { .. }
-+            | ClientRequest::TurnStart { .. }
-+            | ClientRequest::TurnSteer { .. }
-+            | ClientRequest::ReviewStart { .. }
-+            | ClientRequest::OneOffCommandExec { .. }) {
-+            return Err(IoError::new(ErrorKind::PermissionDenied, "Coding sessions are disabled in Dot"));
-+        }
++        check_session_mode(&request)?;
          let (response_tx, response_rx) = oneshot::channel();
          self.command_tx
              .send(ClientCommand::Request {
